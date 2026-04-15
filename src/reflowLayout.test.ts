@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeAll } from "vitest";
 import { prepareWithSegments } from "@chenglou/pretext";
-import { reflowLayout, reflowMetadata, paintVisibleLines, type Obstacle } from "./reflowLayout";
+import { reflowMetadata, paintVisibleLines, type Obstacle } from "./reflowLayout";
 
 // ── Canvas mock for Pretext ──────────────────────────────
 beforeAll(() => {
@@ -27,6 +27,7 @@ beforeAll(() => {
 const FONT = "16px monospace";
 const LINE_HEIGHT = 20;
 const CANVAS_WIDTH = 600;
+const ALL_LINES = 99999; // viewport large enough to get all lines
 
 // Enough text to produce several lines at 600px wide
 const SAMPLE_TEXT =
@@ -38,37 +39,27 @@ const SAMPLE_TEXT =
 describe("reflowLayout", () => {
   it("text with no obstacles fills full width", () => {
     const prepared = prepareWithSegments(SAMPLE_TEXT, FONT);
-    const result = reflowLayout(prepared, CANVAS_WIDTH, LINE_HEIGHT, []);
+    const lines = paintVisibleLines(prepared, CANVAS_WIDTH, LINE_HEIGHT, [], 0, ALL_LINES);
 
-    expect(result.lines.length).toBeGreaterThan(0);
-    // Every line should start at x=0 (full canvas width, no obstacles)
-    for (const line of result.lines) {
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) {
       expect(line.x).toBe(0);
     }
-    expect(result.totalHeight).toBeGreaterThan(0);
   });
 
   it("text flows around a rect obstacle", () => {
-    // Obstacle at x=100, y=20, w=200, h=40 — spans y=20 to y=60
     const obstacle: Obstacle = { x: 100, y: 20, w: 200, h: 40 };
     const prepared = prepareWithSegments(SAMPLE_TEXT, FONT);
-    const result = reflowLayout(prepared, CANVAS_WIDTH, LINE_HEIGHT, [obstacle]);
+    const lines = paintVisibleLines(prepared, CANVAS_WIDTH, LINE_HEIGHT, [obstacle], 0, ALL_LINES);
 
-    expect(result.lines.length).toBeGreaterThan(0);
+    expect(lines.length).toBeGreaterThan(0);
 
-    // Lines whose y-band overlaps [20, 60): bandTop in [20, 40)
-    // These lines should be in slots that don't start at x=0 (obstacle at 100)
-    // or have reduced effective width (split slots).
-    const affectedLines = result.lines.filter((line) => {
-      const bandTop = line.y;
+    const affectedLines = lines.filter((line) => {
       const bandBottom = line.y + LINE_HEIGHT;
-      return bandBottom > obstacle.y && bandTop < obstacle.y + obstacle.h;
+      return bandBottom > obstacle.y && line.y < obstacle.y + obstacle.h;
     });
 
     expect(affectedLines.length).toBeGreaterThan(0);
-
-    // At least one affected line should start at x != 0 (right of obstacle)
-    // or start at 0 with width < full canvas (left slot before obstacle)
     const hasNarrowedSlot = affectedLines.some(
       (line) => line.x !== 0 || line.width < CANVAS_WIDTH - 1,
     );
@@ -76,15 +67,12 @@ describe("reflowLayout", () => {
   });
 
   it("text wraps to below obstacle — returns to full width", () => {
-    // Small obstacle at top of canvas, only covers first couple of lines
     const obstacle: Obstacle = { x: 0, y: 0, w: 300, h: 40 };
     const prepared = prepareWithSegments(SAMPLE_TEXT, FONT);
-    const result = reflowLayout(prepared, CANVAS_WIDTH, LINE_HEIGHT, [obstacle]);
+    const lines = paintVisibleLines(prepared, CANVAS_WIDTH, LINE_HEIGHT, [obstacle], 0, ALL_LINES);
 
-    // Lines below the obstacle (y >= 40) should start at x=0 with full width
-    const belowObstacle = result.lines.filter((line) => line.y >= obstacle.y + obstacle.h);
+    const belowObstacle = lines.filter((line) => line.y >= obstacle.y + obstacle.h);
     expect(belowObstacle.length).toBeGreaterThan(0);
-
     for (const line of belowObstacle) {
       expect(line.x).toBe(0);
     }
@@ -92,9 +80,8 @@ describe("reflowLayout", () => {
 
   it("empty text produces no lines", () => {
     const prepared = prepareWithSegments("", FONT);
-    const result = reflowLayout(prepared, CANVAS_WIDTH, LINE_HEIGHT, []);
-
-    expect(result.lines).toHaveLength(0);
+    const lines = paintVisibleLines(prepared, CANVAS_WIDTH, LINE_HEIGHT, [], 0, ALL_LINES);
+    expect(lines).toHaveLength(0);
   });
 
   it("reflowMetadata returns totalHeight and lineCount without materializing text", () => {
@@ -105,35 +92,32 @@ describe("reflowLayout", () => {
   });
 
   it("obstacle covering full width skips that line band", () => {
-    // Obstacle covers the entire canvas width for one line band
     const obstacle: Obstacle = { x: 0, y: 0, w: CANVAS_WIDTH, h: LINE_HEIGHT };
     const prepared = prepareWithSegments(SAMPLE_TEXT, FONT);
-    const result = reflowLayout(prepared, CANVAS_WIDTH, LINE_HEIGHT, [obstacle]);
+    const lines = paintVisibleLines(prepared, CANVAS_WIDTH, LINE_HEIGHT, [obstacle], 0, ALL_LINES);
 
-    // No lines should appear in the first line band (y=0)
-    const firstBandLines = result.lines.filter((line) => line.y === 0);
+    const firstBandLines = lines.filter((line) => line.y === 0);
     expect(firstBandLines).toHaveLength(0);
 
-    // Lines should still appear below the obstacle
-    const belowLines = result.lines.filter((line) => line.y >= LINE_HEIGHT);
+    const belowLines = lines.filter((line) => line.y >= LINE_HEIGHT);
     expect(belowLines.length).toBeGreaterThan(0);
   });
 
   it("paintVisibleLines returns only lines in viewport", () => {
     const prepared = prepareWithSegments(SAMPLE_TEXT, FONT);
-    const all = reflowLayout(prepared, CANVAS_WIDTH, LINE_HEIGHT, []);
+    const all = paintVisibleLines(prepared, CANVAS_WIDTH, LINE_HEIGHT, [], 0, ALL_LINES);
     const visible = paintVisibleLines(prepared, CANVAS_WIDTH, LINE_HEIGHT, [], 0, 40);
     expect(visible.length).toBeGreaterThan(0);
-    expect(visible.length).toBeLessThanOrEqual(all.lines.length);
+    expect(visible.length).toBeLessThanOrEqual(all.length);
     for (const line of visible) {
-      expect(line.y).toBeLessThan(40 + LINE_HEIGHT); // 1-line padding below viewport
+      expect(line.y).toBeLessThan(40 + LINE_HEIGHT);
     }
   });
 
   it("paintVisibleLines with scroll offset skips top lines", () => {
     const prepared = prepareWithSegments(SAMPLE_TEXT, FONT);
-    const all = reflowLayout(prepared, CANVAS_WIDTH, LINE_HEIGHT, []);
-    if (all.lines.length < 3) return;
+    const all = paintVisibleLines(prepared, CANVAS_WIDTH, LINE_HEIGHT, [], 0, ALL_LINES);
+    if (all.length < 3) return;
     const visible = paintVisibleLines(prepared, CANVAS_WIDTH, LINE_HEIGHT, [], 40, 40);
     expect(visible.length).toBeGreaterThan(0);
     for (const line of visible) {

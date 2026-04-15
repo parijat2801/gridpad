@@ -31,11 +31,6 @@ export interface PositionedLine {
   startCursor: { segmentIndex: number; graphemeIndex: number };
 }
 
-export interface ReflowResult {
-  lines: PositionedLine[];
-  totalHeight: number;
-}
-
 interface Interval {
   left: number;
   right: number;
@@ -63,65 +58,6 @@ export interface ReflowMetadata {
   totalHeight: number;
   lineCount: number;
   obstacles: Obstacle[];
-}
-
-/** @deprecated Use reflowMetadata + paintVisibleLines */
-export function reflowLayout(
-  prepared: PreparedTextWithSegments,
-  canvasWidth: number,
-  lineHeight: number,
-  obstacles: Obstacle[],
-): ReflowResult {
-  const lines: PositionedLine[] = [];
-  let cursor: LayoutCursor = { segmentIndex: 0, graphemeIndex: 0 };
-  let lineTop = 0;
-  let exhausted = false;
-
-  while (!exhausted) {
-    const bandTop = lineTop;
-    const bandBottom = lineTop + lineHeight;
-
-    // Find obstacles overlapping this line band
-    const blocked: Interval[] = [];
-    for (const obs of obstacles) {
-      if (bandBottom <= obs.y || bandTop >= obs.y + obs.h) continue;
-      blocked.push({ left: obs.x, right: obs.x + obs.w });
-    }
-
-    const slots = carveSlots({ left: 0, right: canvasWidth }, blocked);
-
-    if (slots.length === 0) {
-      // No space for text on this line — skip it
-      lineTop += lineHeight;
-      // Safety: if we're way past all obstacles, break
-      if (lineTop > 50000) break;
-      continue;
-    }
-
-    // Sort slots left to right
-    slots.sort((a, b) => a.left - b.left);
-
-    for (const slot of slots) {
-      const slotWidth = slot.right - slot.left;
-      const line = layoutNextLine(prepared, cursor, slotWidth);
-      if (line === null) {
-        exhausted = true;
-        break;
-      }
-      lines.push({
-        x: Math.round(slot.left),
-        y: Math.round(lineTop),
-        text: line.text,
-        width: line.width,
-        startCursor: { segmentIndex: line.start.segmentIndex, graphemeIndex: line.start.graphemeIndex },
-      });
-      cursor = line.end;
-    }
-
-    lineTop += lineHeight;
-  }
-
-  return { lines, totalHeight: lineTop };
 }
 
 export function reflowMetadata(
