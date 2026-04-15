@@ -590,7 +590,6 @@ export default function DemoV2() {
           </button>
         ))}
       </div>
-      <div style={{ height: contentHeight(), pointerEvents: "none" }} />
       <canvas
         ref={canvasRef}
         tabIndex={0}
@@ -599,6 +598,7 @@ export default function DemoV2() {
         onMouseMove={onMouseMove}
         onMouseUp={onMouseUp}
       />
+      <div style={{ height: contentHeight(), pointerEvents: "none" }} />
     </div>
   );
 }
