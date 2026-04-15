@@ -74,6 +74,7 @@ const TOOL_BUTTONS: { tool: ToolName; label: string }[] = [
 export default function DemoV2() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [ready, setReady] = useState(false);
+  const [docHeight, setDocHeight] = useState(100);
   const framesRef = useRef<Frame[]>([]);
   const proseRef = useRef("");
   const preparedRef = useRef<PreparedTextWithSegments | null>(null);
@@ -111,7 +112,7 @@ export default function DemoV2() {
   function scheduleAutosave() {
     if (!fileHandleRef.current) return;
     if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
-    autosaveTimerRef.current = setTimeout(() => { if (fileHandleRef.current) void saveToHandle(fileHandleRef.current); }, 500);
+    autosaveTimerRef.current = setTimeout(() => { if (fileHandleRef.current) void saveToHandle(fileHandleRef.current); }, 2000);
   }
   function setTool(t: ToolName) { activeToolRef.current = t; setActiveTool(t); drawPreviewRef.current = null; textPlacementRef.current = null; }
 
@@ -136,8 +137,9 @@ export default function DemoV2() {
   }
 
   function doLayout() {
-    if (!preparedRef.current) { metaRef.current = { totalHeight: 0, lineCount: 0, obstacles: [] }; return; }
+    if (!preparedRef.current) { metaRef.current = { totalHeight: 0, lineCount: 0, obstacles: [] }; setDocHeight(100); return; }
     metaRef.current = reflowMetadata(preparedRef.current, sizeRef.current.w, LH, framesToObstacles(framesRef.current));
+    setDocHeight(contentHeight());
   }
 
   /** Total document height in CSS pixels (for scroll spacer). */
@@ -187,7 +189,7 @@ export default function DemoV2() {
         renderFrameSelection(ctx, sel.frame, sel.absX, sel.absY);
       }
     }
-    // Prose cursor
+    // Prose cursor — reuse the visible lines already computed above
     const cursor = proseCursorRef.current;
     if (cursor && blinkRef.current && preparedRef.current) {
       const charWidth = getCharWidth();
@@ -195,14 +197,17 @@ export default function DemoV2() {
         preparedRef.current, w, LH,
         metaRef.current.obstacles, scrollTop, viewH,
       );
+      // Find the line that contains this cursor position.
+      // segmentIndex = source line, graphemeIndex = column offset within that line.
+      // A wrapped source line produces multiple PositionedLines with the same segmentIndex
+      // but increasing graphemeIndex ranges.
       for (const pl of cursorLines) {
-        if (pl.startCursor.segmentIndex === cursor.row && pl.startCursor.graphemeIndex <= cursor.col) {
-          const colInLine = cursor.col - pl.startCursor.graphemeIndex;
-          if (colInLine <= pl.text.length) {
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(pl.x + colInLine * charWidth, pl.y, 2, LH);
-            break;
-          }
+        if (pl.startCursor.segmentIndex !== cursor.row) continue;
+        const colInLine = cursor.col - pl.startCursor.graphemeIndex;
+        if (colInLine >= 0 && colInLine <= pl.text.length) {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(pl.x + colInLine * charWidth, pl.y, 2, LH);
+          break;
         }
       }
     }
@@ -417,7 +422,7 @@ export default function DemoV2() {
   }, []);
 
   useEffect(() => {
-    const fn = () => { sizeRef.current = { w: window.innerWidth, h: window.innerHeight }; };
+    const fn = () => { sizeRef.current = { w: window.innerWidth, h: window.innerHeight }; doLayout(); paint(); };
     window.addEventListener("resize", fn);
     return () => window.removeEventListener("resize", fn);
   }, []);
@@ -593,12 +598,12 @@ export default function DemoV2() {
       <canvas
         ref={canvasRef}
         tabIndex={0}
-        style={{ display: "block", width: sizeRef.current.w, position: "sticky", top: 0, outline: "none", cursor: "default" }}
+        style={{ display: "block", width: sizeRef.current.w, height: sizeRef.current.h, position: "sticky", top: 0, outline: "none", cursor: "default" }}
         onMouseDown={onMouseDown}
         onMouseMove={onMouseMove}
         onMouseUp={onMouseUp}
       />
-      <div style={{ height: contentHeight(), pointerEvents: "none" }} />
+      <div style={{ height: Math.max(0, docHeight - sizeRef.current.h), pointerEvents: "none" }} />
     </div>
   );
 }
