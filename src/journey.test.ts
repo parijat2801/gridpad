@@ -467,6 +467,18 @@ describe("journey: real-world files", () => {
   });
 });
 
+// ── 7b. Large file stress ─────────────────────────────────
+
+describe("journey: large files", () => {
+  it("large pure-prose file opens without OOM", () => {
+    const bigDoc = "# Big File\n\n" + "Lorem ipsum dolor sit amet. ".repeat(500);
+    expect(() => simulateOpen(bigDoc)).not.toThrow();
+    const { frames, proseText } = simulateOpen(bigDoc);
+    expect(frames.length).toBe(0);
+    expect(proseText.length).toBeGreaterThan(1000);
+  });
+});
+
 // ── 8. Edge cases that will bite real users ──────────────
 
 describe("journey: edge cases", () => {

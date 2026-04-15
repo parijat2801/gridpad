@@ -7,7 +7,7 @@ import { scan } from "./scanner";
 import { detectRegions } from "./regions";
 import { type Frame, framesFromRegions, framesToObstacles, hitTestFrames, moveFrame, resizeFrame, createRectFrame, createLineFrame, createTextFrame } from "./frame";
 import { renderFrame, renderFrameSelection } from "./frameRenderer";
-import { reflowLayout, type PositionedLine } from "./reflowLayout";
+import { reflowMetadata, paintVisibleLines, type ReflowMetadata } from "./reflowLayout";
 import { FG_COLOR, measureCellSize, getCharWidth, getCharHeight, FONT_SIZE, FONT_FAMILY } from "./grid";
 import { insertChar, deleteChar, type CursorPos } from "./proseCursor";
 import { framesToMarkdown } from "./serialize";
@@ -77,7 +77,7 @@ export default function DemoV2() {
   const framesRef = useRef<Frame[]>([]);
   const proseRef = useRef("");
   const preparedRef = useRef<PreparedTextWithSegments | null>(null);
-  const linesRef = useRef<PositionedLine[]>([]);
+  const metaRef = useRef<ReflowMetadata>({ totalHeight: 0, lineCount: 0, obstacles: [] });
   const selectedRef = useRef<string | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const cwRef = useRef(0);
@@ -136,78 +136,97 @@ export default function DemoV2() {
   }
 
   function doLayout() {
-    if (!preparedRef.current) { linesRef.current = []; return; }
-    linesRef.current = reflowLayout(preparedRef.current, sizeRef.current.w, LH, framesToObstacles(framesRef.current)).lines;
+    if (!preparedRef.current) { metaRef.current = { totalHeight: 0, lineCount: 0, obstacles: [] }; return; }
+    metaRef.current = reflowMetadata(preparedRef.current, sizeRef.current.w, LH, framesToObstacles(framesRef.current));
+  }
+
+  /** Total document height in CSS pixels (for scroll spacer). */
+  function contentHeight(): number {
+    let h = metaRef.current.totalHeight;
+    for (const f of framesRef.current) h = Math.max(h, f.y + f.h);
+    return Math.max(h + 40, 100);
   }
 
   function paint() {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const { w } = sizeRef.current;
-    let contentH = 100;
-    for (const line of linesRef.current) contentH = Math.max(contentH, line.y + LH);
-    for (const f of framesRef.current) contentH = Math.max(contentH, f.y + f.h);
-    contentH = Math.max(contentH + 40, sizeRef.current.h);
+    const { w, h: viewH } = sizeRef.current;
+    const scrollTop = canvas.parentElement?.scrollTop ?? 0;
     const dpr = window.devicePixelRatio || 1;
-    const pw = Math.floor(w * dpr), ph = Math.floor(contentH * dpr);
+
+    // Canvas is VIEWPORT-sized — fixed regardless of document length
+    const pw = Math.floor(w * dpr), ph = Math.floor(viewH * dpr);
     if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
+
     const ctx = canvas.getContext("2d")!;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = BG; ctx.fillRect(0, 0, w, contentH);
+    ctx.translate(0, -scrollTop);
+
+    ctx.fillStyle = BG;
+    ctx.fillRect(0, scrollTop, w, viewH);
     ctx.font = FONT; ctx.fillStyle = FG_COLOR; ctx.textBaseline = "top";
-    // Viewport culling — only draw visible content
-    const scrollTop = canvas.parentElement?.scrollTop ?? 0;
-    const viewH = sizeRef.current.h;
-    const viewTop = scrollTop - LH; // pad one line above
-    const viewBot = scrollTop + viewH + LH; // pad one line below
-    for (const line of linesRef.current) {
-      if (line.y + LH >= viewTop && line.y <= viewBot) ctx.fillText(line.text, line.x, line.y);
+
+    // Stream only visible lines
+    if (preparedRef.current) {
+      const visible = paintVisibleLines(
+        preparedRef.current, w, LH,
+        metaRef.current.obstacles, scrollTop, viewH,
+      );
+      for (const line of visible) ctx.fillText(line.text, line.x, line.y);
     }
+
+    // Frames (with viewport culling)
+    const viewTop = scrollTop - LH, viewBot = scrollTop + viewH + LH;
     const cw = cwRef.current, ch = chRef.current;
     for (const frame of framesRef.current) {
       if (frame.y + frame.h >= viewTop && frame.y <= viewBot) renderFrame(ctx, frame, 0, 0, cw, ch);
     }
     if (selectedRef.current) {
       const sel = findFrameById(framesRef.current, selectedRef.current);
-      if (sel) renderFrameSelection(ctx, sel.frame, sel.absX, sel.absY);
-    }
-    // Prose cursor (blinking)
-    const cursor = proseCursorRef.current;
-    if (cursor && blinkRef.current) {
-      const charWidth = getCharWidth();
-      const srcLines = proseRef.current.split("\n");
-      let srcRow = 0;
-      for (const pl of linesRef.current) {
-        if (srcRow === cursor.row) {
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(pl.x + cursor.col * charWidth, pl.y, 2, LH);
-          break;
-        }
-        const srcLineText = srcLines[srcRow] ?? "";
-        if (pl.text.length >= srcLineText.length) srcRow++;
+      if (sel && sel.absY + sel.frame.h >= viewTop && sel.absY <= viewBot) {
+        renderFrameSelection(ctx, sel.frame, sel.absX, sel.absY);
       }
     }
-    // Text frame cursor (blinking)
+    // Prose cursor
+    const cursor = proseCursorRef.current;
+    if (cursor && blinkRef.current && preparedRef.current) {
+      const charWidth = getCharWidth();
+      const cursorLines = paintVisibleLines(
+        preparedRef.current, w, LH,
+        metaRef.current.obstacles, scrollTop, viewH,
+      );
+      for (const pl of cursorLines) {
+        if (pl.startCursor.segmentIndex === cursor.row && pl.startCursor.graphemeIndex <= cursor.col) {
+          const colInLine = cursor.col - pl.startCursor.graphemeIndex;
+          if (colInLine <= pl.text.length) {
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(pl.x + colInLine * charWidth, pl.y, 2, LH);
+            break;
+          }
+        }
+      }
+    }
+    // Text frame cursor
     const te = textEditRef.current;
     if (te && blinkRef.current) {
       const found = findFrameById(framesRef.current, te.frameId);
       if (found && found.frame.content?.type === "text") {
         const charWidth = getCharWidth();
-        const charHeight = chRef.current;
         ctx.fillStyle = "#ffffff";
-        ctx.fillRect(found.absX + te.col * charWidth, found.absY, 2, charHeight);
+        ctx.fillRect(found.absX + te.col * charWidth, found.absY, 2, chRef.current);
       }
     }
-    // Drawing tool preview + text placement
+    // Drawing tool preview
     const preview = drawPreviewRef.current;
     if (preview) {
       const x1 = Math.min(preview.startX, preview.curX), y1 = Math.min(preview.startY, preview.curY);
       const x2 = Math.max(preview.startX, preview.curX), y2 = Math.max(preview.startY, preview.curY);
       ctx.save(); ctx.strokeStyle = "#4a90e2"; ctx.lineWidth = 1.5; ctx.setLineDash([4, 4]);
-      if (activeToolRef.current === "rect") { ctx.strokeRect(x1, y1, x2 - x1, y2 - y1); }
+      if (activeToolRef.current === "rect") ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
       else { ctx.beginPath(); ctx.moveTo(preview.startX, preview.startY); ctx.lineTo(preview.curX, preview.curY); ctx.stroke(); }
       ctx.restore();
     }
+    // Text placement preview
     const tp = textPlacementRef.current;
     if (tp) {
       const cw2 = cwRef.current, ch2 = chRef.current;
@@ -244,16 +263,20 @@ export default function DemoV2() {
   }
 
   function proseCursorFromClick(px: number, py: number): CursorPos | null {
-    if (linesRef.current.length === 0) return null;
+    if (!preparedRef.current) return null;
+    const scrollTop = canvasRef.current?.parentElement?.scrollTop ?? 0;
+    const visible = paintVisibleLines(
+      preparedRef.current, sizeRef.current.w, LH,
+      metaRef.current.obstacles, scrollTop, sizeRef.current.h,
+    );
+    if (visible.length === 0) return null;
     const charWidth = getCharWidth();
-    // Find the closest reflow line by Y
     let bestIdx = 0, bestDist = Infinity;
-    for (let i = 0; i < linesRef.current.length; i++) {
-      const dist = Math.abs(linesRef.current[i].y + LH / 2 - py);
+    for (let i = 0; i < visible.length; i++) {
+      const dist = Math.abs(visible[i].y + LH / 2 - py);
       if (dist < bestDist) { bestDist = dist; bestIdx = i; }
     }
-    const best = linesRef.current[bestIdx];
-    // Use Pretext's cursor directly — segmentIndex = source line, graphemeIndex = column offset
+    const best = visible[bestIdx];
     const row = best.startCursor.segmentIndex;
     const clickCol = Math.max(0, Math.floor((px - best.x) / charWidth));
     const col = best.startCursor.graphemeIndex + Math.min(clickCol, best.text.length);
@@ -567,10 +590,11 @@ export default function DemoV2() {
           </button>
         ))}
       </div>
+      <div style={{ height: contentHeight(), pointerEvents: "none" }} />
       <canvas
         ref={canvasRef}
         tabIndex={0}
-        style={{ display: "block", width: sizeRef.current.w, outline: "none", cursor: "default" }}
+        style={{ display: "block", width: sizeRef.current.w, position: "sticky", top: 0, outline: "none", cursor: "default" }}
         onMouseDown={onMouseDown}
         onMouseMove={onMouseMove}
         onMouseUp={onMouseUp}
