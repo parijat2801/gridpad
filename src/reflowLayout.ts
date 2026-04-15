@@ -10,6 +10,7 @@
 
 import {
   layoutNextLine,
+  layoutNextLineRange,
   type PreparedTextWithSegments,
   type LayoutCursor,
 } from "@chenglou/pretext";
@@ -58,6 +59,13 @@ function carveSlots(base: Interval, blocked: Interval[]): Interval[] {
   return slots.filter(s => s.right - s.left >= 20); // min slot width
 }
 
+export interface ReflowMetadata {
+  totalHeight: number;
+  lineCount: number;
+  obstacles: Obstacle[];
+}
+
+/** @deprecated Use reflowMetadata + paintVisibleLines */
 export function reflowLayout(
   prepared: PreparedTextWithSegments,
   canvasWidth: number,
@@ -114,4 +122,117 @@ export function reflowLayout(
   }
 
   return { lines, totalHeight: lineTop };
+}
+
+export function reflowMetadata(
+  prepared: PreparedTextWithSegments,
+  canvasWidth: number,
+  lineHeight: number,
+  obstacles: Obstacle[],
+): ReflowMetadata {
+  let cursor: LayoutCursor = { segmentIndex: 0, graphemeIndex: 0 };
+  let lineTop = 0;
+  let lineCount = 0;
+  let exhausted = false;
+
+  while (!exhausted) {
+    const bandTop = lineTop;
+    const bandBottom = lineTop + lineHeight;
+
+    const blocked: Interval[] = [];
+    for (const obs of obstacles) {
+      if (bandBottom <= obs.y || bandTop >= obs.y + obs.h) continue;
+      blocked.push({ left: obs.x, right: obs.x + obs.w });
+    }
+
+    const slots = carveSlots({ left: 0, right: canvasWidth }, blocked);
+
+    if (slots.length === 0) {
+      lineTop += lineHeight;
+      if (lineTop > 50000) break;
+      continue;
+    }
+
+    slots.sort((a, b) => a.left - b.left);
+
+    for (const slot of slots) {
+      const range = layoutNextLineRange(prepared, cursor, slot.right - slot.left);
+      if (range === null) { exhausted = true; break; }
+      lineCount++;
+      cursor = range.end;
+    }
+
+    lineTop += lineHeight;
+  }
+
+  return { totalHeight: lineTop, lineCount, obstacles };
+}
+
+/**
+ * Stream-layout only the lines visible in [scrollTop, scrollTop+viewportHeight].
+ * Uses layoutNextLineRange to skip lines above viewport (cheap — no text
+ * materialization). Calls layoutNextLine only for visible lines.
+ */
+export function paintVisibleLines(
+  prepared: PreparedTextWithSegments,
+  canvasWidth: number,
+  lineHeight: number,
+  obstacles: Obstacle[],
+  scrollTop: number,
+  viewportHeight: number,
+): PositionedLine[] {
+  const viewTop = scrollTop - lineHeight;
+  const viewBot = scrollTop + viewportHeight + lineHeight;
+  const result: PositionedLine[] = [];
+  let cursor: LayoutCursor = { segmentIndex: 0, graphemeIndex: 0 };
+  let lineTop = 0;
+  let exhausted = false;
+
+  while (!exhausted) {
+    const bandTop = lineTop;
+    const bandBottom = lineTop + lineHeight;
+
+    if (bandTop > viewBot) break;
+
+    const blocked: Interval[] = [];
+    for (const obs of obstacles) {
+      if (bandBottom <= obs.y || bandTop >= obs.y + obs.h) continue;
+      blocked.push({ left: obs.x, right: obs.x + obs.w });
+    }
+
+    const slots = carveSlots({ left: 0, right: canvasWidth }, blocked);
+
+    if (slots.length === 0) {
+      lineTop += lineHeight;
+      if (lineTop > 50000) break;
+      continue;
+    }
+
+    slots.sort((a, b) => a.left - b.left);
+
+    const inViewport = bandBottom > viewTop && bandTop < viewBot;
+
+    for (const slot of slots) {
+      if (inViewport) {
+        const line = layoutNextLine(prepared, cursor, slot.right - slot.left);
+        if (line === null) { exhausted = true; break; }
+        result.push({
+          x: Math.round(slot.left),
+          y: Math.round(lineTop),
+          text: line.text,
+          width: line.width,
+          startCursor: { segmentIndex: line.start.segmentIndex, graphemeIndex: line.start.graphemeIndex },
+        });
+        cursor = line.end;
+      } else {
+        const range = layoutNextLineRange(prepared, cursor, slot.right - slot.left);
+        if (range === null) { exhausted = true; break; }
+        cursor = range.end;
+      }
+    }
+
+    lineTop += lineHeight;
+  }
+
+  return result;
 }
