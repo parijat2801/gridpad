@@ -1,1013 +1,1360 @@
-# Phase 3–4: EditorState — CodeMirror prose model + zustand frame store
+# Phase 3: EditorState Module
+
+**Goal:** Create `src/editorState.ts` — a single headlessly-testable module that
+wraps CodeMirror 6's `EditorState`. Prose text lives in the CM doc. Frames, tool,
+regions, and proseParts live as `StateField`s inside the same `EditorState`. All
+operations are CM transactions so a single `history()` extension gives one undo
+stack for everything: prose edits and frame mutations.
+
+**Architecture:**
+
+```
+EditorState
+├── doc: Text                               ← prose text (CM built-in)
+├── selection: EditorSelection              ← cursor + selection (CM built-in)
+├── history (extension)                    ← undo/redo (CM built-in via @codemirror/commands)
+├── framesField: StateField<Frame[]>        ← wireframe positions (custom)
+├── toolField: StateField<ToolName>         ← active tool (custom)
+├── regionsField: StateField<Region[]>      ← scan regions for save (custom)
+└── prosePartsField: StateField<ProsePart[]> ← prose parts for save (custom)
+```
+
+Frame operations are dispatched as CM `StateEffect`s inside a transaction.
+`history()` treats effects as part of the transaction, so Cmd+Z undoes frame
+moves alongside text deletions — one stack, no coordination needed.
+
+**Tech Stack:**
+- `@codemirror/state` 6.6.x — `EditorState`, `StateField`, `StateEffect`, `Text`, `Transaction`
+- `@codemirror/commands` 6.8.x — `history`, `undo`, `redo`
+- Vitest (already installed) — all tests run headlessly, no DOM required
 
 **Branch:** `feature/editor-state`
-**Prerequisite:** Phases 1–2 complete (dead code deleted, scanToFrames merged)
-**Goal:** Build `editorState.ts` and `frameStore.ts` as shadow state machines that
-run alongside DemoV2 without replacing it yet (Phase 5 does the swap).
+**Prerequisite:** Phases 1–2 complete (dead code deleted, `scanToFrames` merged)
+
+> **Phase 2 ordering note:** `framesFromRegions` must be rewritten in Phase 2
+> BEFORE `scanToFrames` is created. `scanToFrames` (used by
+> `createEditorStateFromText` in Phase 3) depends on the rewritten
+> `framesFromRegions` being in place. Do not start Phase 3 Task 1 until
+> Phase 2 is fully complete.
 
 ---
 
-## Context and motivation
+## Task 1: Install CM dependencies and scaffold `editorState.ts`
 
-DemoV2 manages prose state with three mutable refs:
-- `proseRef` — the raw string
-- `preparedRef` — Pretext PreparedTextWithSegments
-- `proseCursorRef` — `{ row, col }`
-
-Every keypress mutates all three in sequence, with no history. This means:
-1. No undo/redo for prose edits
-2. Cursor position is a plain ref; any bug silently corrupts it
-3. `proseCursor.ts` reimplements text mutation logic that CM already provides
-
-The goal of Phase 3 is to replace these three refs with a single immutable
-`EditorState` value from `@codemirror/state`, backed by CM's `history`
-extension for undo/redo.
-
-Phase 4 does the same for frames: replaces `framesRef` + `selectedRef` with a
-zustand store, adding zundo for undo history.
-
-Both modules are built and fully tested BEFORE Phase 5 touches DemoV2.
-
----
-
-## Position mapping — the critical invariant
-
-This is where bugs will hide. Document it precisely before writing any code.
-
-### Three coordinate systems in play
-
-```
-CM flat pos      row/col (Gridpad)      Pretext cursor
-─────────────    ──────────────────     ──────────────────────────────────
-pos: number      { row: number,         { segmentIndex: number,
-                   col: number }          graphemeIndex: number }
-```
-
-### CM ↔ row/col
-
-CM's `Text` object (accessed via `state.doc`) stores text as a rope.
-- `doc.line(n)` — 1-indexed, returns `{ from, to, text }` for the nth line
-- `doc.lineAt(pos)` — returns the `Line` containing absolute position `pos`
-
-Gridpad `row` is **0-indexed**. So:
-- row/col → CM pos: `doc.line(row + 1).from + col`
-- CM pos → row/col: `lineAt(pos)` → `{ row: line.number - 1, col: pos - line.from }`
-
-**Edge cases:**
-- `col` must not exceed `line.length`. CM allows `col === line.length` (cursor
-  at end of line, before the `\n`). Gridpad does too — clamp on read, not on write.
-- `doc.line(1)` on an empty doc (`""`) has `from=0, to=0, length=0`. That is
-  valid: `{ row: 0, col: 0 }` maps to `pos=0`.
-- Multi-line: `"Hello\nWorld"` — line 1 = `"Hello"` (from=0, to=5),
-  line 2 = `"World"` (from=6, to=11). The `\n` separator is at pos 5;
-  `line.from` for line 2 is 6. So `rowColToPos({row:1, col:0}) = 6` (correct).
-
-### row/col ↔ Pretext segmentIndex
-
-Pretext `prepareWithSegments(text, font, opts)` receives text with `\n`
-delimiters. The segments are the source lines split by `\n`.
-
-**Invariant:** `segmentIndex === row` when:
-- The text passed to `prepareWithSegments` is exactly `state.doc.toString()`
-- There has been no re-preparation with a different string
-
-`graphemeIndex` is the column offset within the visual line as rendered by
-Pretext — for ASCII prose this equals `col`, but it is a grapheme cluster
-index, not a byte or code-unit index.
-
-**When Pretext wraps a long source line**, it produces multiple
-`PositionedLine` records all with the same `segmentIndex` but increasing
-`graphemeIndex`. The cursor-to-pixel mapping in DemoV2 already handles this
-correctly (lines 204–212 of DemoV2.tsx). `editorState.ts` does not need to
-reproduce that logic — it stays in the paint path.
-
-### Summary table
-
-| Gridpad | CM | Pretext |
-|---|---|---|
-| `row` (0-indexed) | `doc.line(row+1).number - 1` | `segmentIndex` |
-| `col` (0-indexed grapheme) | `pos - doc.lineAt(pos).from` | `graphemeIndex` |
-| full string | `doc.toString()` | text passed to `prepareWithSegments` |
-
----
-
-## Step 0 — Install dependencies
+### 1.1 Install
 
 ```bash
-npm install @codemirror/state @codemirror/commands zustand zundo
+npm install @codemirror/state@6.6.0 @codemirror/commands@6.8.0
 ```
 
-Expected additions to `package.json` dependencies:
-- `"@codemirror/state": "^6.6.0"`
-- `"@codemirror/commands": "^6.8.0"`
-- `"zustand": "^5.0.12"`
-- `"zundo": "^2.3.0"`
+Verify both appear in `package.json` under `dependencies` (not `devDependencies`
+— they are needed at runtime, not just in tests).
 
-Verify no DOM is touched at import time:
+### 1.2 Create `src/editorState.ts`
 
-```bash
-node -e "import('@codemirror/state').then(m => console.log('ok', Object.keys(m)))"
+This module exports:
+- All `StateEffect` definitions (one per mutation type)
+- All `StateField` definitions
+- `createEditorState` — factory function (takes `{ prose, frames, regions, proseParts }`)
+- `createEditorStateFromText` — convenience factory (takes `text, charWidth, charHeight`; runs `scanToFrames` internally)
+- Prose operations: `proseInsert`, `proseDeleteBefore`, `moveCursorTo`
+- Frame operations: `applyMoveFrame`, `applyResizeFrame`, `applyAddFrame`, `applyDeleteFrame`
+- Tool setter: `setTool`
+- Undo/redo: `editorUndo`, `editorRedo`
+- Accessors: `getDoc`, `getCursor`, `getFrames`, `getTool`, `getRegions`, `getProseParts`
+- Position converters: `rowColToPos`, `posToRowCol`
+
+**Complete implementation (`src/editorState.ts`):**
+
+```typescript
+// src/editorState.ts
+// Single CM EditorState backing all of Gridpad's state.
+// Prose in doc, frames/tool/regions/proseParts as StateFields.
+// One history stack for everything — no zustand, no zundo.
+
+import {
+  EditorState,
+  StateField,
+  StateEffect,
+  Transaction,
+  type Extension,
+} from "@codemirror/state";
+import { history, undo, redo, undoDepth, redoDepth } from "@codemirror/commands";
+import type { Frame } from "./frame";
+import { moveFrame, resizeFrame } from "./frame";
+import type { Region } from "./regions";
+import { scanToFrames } from "./scanner";
+
+export { undoDepth, redoDepth };
+
+// ── Types ──────────────────────────────────────────────────────────────────
+
+export type ToolName = "select" | "rect" | "line" | "text";
+
+export interface ProsePart {
+  startRow: number;
+  text: string;
+}
+
+export interface CursorPos {
+  row: number;  // 0-indexed line number
+  col: number;  // 0-indexed grapheme cluster offset within that line
+}
+
+// ── StateEffects ───────────────────────────────────────────────────────────
+
+export const moveFrameEffect = StateEffect.define<{
+  id: string;
+  dx: number;
+  dy: number;
+}>();
+
+export const resizeFrameEffect = StateEffect.define<{
+  id: string;
+  w: number;
+  h: number;
+  charWidth: number;
+  charHeight: number;
+}>();
+
+export const addFrameEffect = StateEffect.define<Frame>();
+
+export const deleteFrameEffect = StateEffect.define<{ id: string }>();
+
+export const setToolEffect = StateEffect.define<ToolName>();
+
+export const setRegionsEffect = StateEffect.define<Region[]>();
+
+export const setProsePartsEffect = StateEffect.define<ProsePart[]>();
+
+// ── StateFields ────────────────────────────────────────────────────────────
+
+export const framesField = StateField.define<Frame[]>({
+  create: () => [],
+  update(frames, tr: Transaction) {
+    let result = frames;
+    for (const e of tr.effects) {
+      if (e.is(moveFrameEffect)) {
+        result = result.map((f) =>
+          f.id === e.value.id
+            ? moveFrame(f, { dx: e.value.dx, dy: e.value.dy })
+            : f,
+        );
+      } else if (e.is(resizeFrameEffect)) {
+        result = result.map((f) =>
+          f.id === e.value.id
+            ? resizeFrame(
+                f,
+                { w: e.value.w, h: e.value.h },
+                e.value.charWidth,
+                e.value.charHeight,
+              )
+            : f,
+        );
+      } else if (e.is(addFrameEffect)) {
+        result = [...result, e.value];
+      } else if (e.is(deleteFrameEffect)) {
+        result = result.filter((f) => f.id !== e.value.id);
+      }
+    }
+    return result;
+  },
+});
+
+export const toolField = StateField.define<ToolName>({
+  create: () => "select",
+  update(tool, tr: Transaction) {
+    for (const e of tr.effects) {
+      if (e.is(setToolEffect)) return e.value;
+    }
+    return tool;
+  },
+});
+
+export const regionsField = StateField.define<Region[]>({
+  create: () => [],
+  update(regions, tr: Transaction) {
+    for (const e of tr.effects) {
+      if (e.is(setRegionsEffect)) return e.value;
+    }
+    return regions;
+  },
+});
+
+export const prosePartsField = StateField.define<ProsePart[]>({
+  create: () => [],
+  update(parts, tr: Transaction) {
+    for (const e of tr.effects) {
+      if (e.is(setProsePartsEffect)) return e.value;
+    }
+    return parts;
+  },
+});
+
+// ── Factory ────────────────────────────────────────────────────────────────
+
+export interface EditorStateInit {
+  prose: string;
+  frames: Frame[];
+  regions: Region[];
+  proseParts: ProsePart[];
+}
+
+export function createEditorState(init: EditorStateInit): EditorState {
+  const { prose, frames, regions, proseParts } = init;
+  const extensions: Extension[] = [
+    history(),
+    framesField.init(() => frames),    toolField,
+    regionsField.init(() => regions),
+    prosePartsField.init(() => proseParts),
+  ];
+  return EditorState.create({ doc: prose, extensions });
+}
+
+// Convenience factory — runs scanToFrames internally.
+// Used by Phase 5/6 callers that have raw text + cell dimensions.
+export function createEditorStateFromText(
+  text: string,
+  charWidth: number,
+  charHeight: number,
+): EditorState {
+  const { frames, prose, regions } = scanToFrames(text, charWidth, charHeight);
+  const proseText = prose.map((p) => p.text).join("\n\n");
+  return createEditorState({ prose: proseText, frames, regions, proseParts: prose });
+}
+
+// ── Accessors ──────────────────────────────────────────────────────────────
+
+export function getDoc(state: EditorState): string {
+  return state.doc.toString();
+}
+
+export function getFrames(state: EditorState): Frame[] {
+  return state.field(framesField);
+}
+
+export function getTool(state: EditorState): ToolName {
+  return state.field(toolField);
+}
+
+export function getRegions(state: EditorState): Region[] {
+  return state.field(regionsField);
+}
+
+export function getProseParts(state: EditorState): ProsePart[] {
+  return state.field(prosePartsField);
+}
+
+// getCursor returns the cursor as grapheme {row, col}.
+// Returns null if the selection is a range (not a collapsed cursor).
+export function getCursor(state: EditorState): CursorPos | null {
+  const sel = state.selection.main;
+  if (!sel.empty) return null;
+  return posToRowCol(state, sel.from);
+}
+
+// ── Position converters ────────────────────────────────────────────────────
+//
+// CRITICAL: CM doc uses UTF-16 code unit offsets. Gridpad canvas uses
+// grapheme cluster columns (what the user sees). These differ for:
+//   - Emoji: 🎉 is U+1F389, 2 UTF-16 code units, 1 grapheme
+//   - ZWJ sequences: 👨‍👩‍👧‍👦 = many code units, 1 grapheme
+//   - Combining marks: n + U+0303 (combining tilde) = 2 code units, 1 grapheme
+//
+// rowColToPos: grapheme (row, col) → CM code unit offset
+// posToRowCol: CM code unit offset → grapheme (row, col)
+//
+// Implementation uses Intl.Segmenter (available in Node 16+, all modern browsers).
+
+const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+// Sum UTF-16 code unit lengths of the first `col` grapheme clusters in `lineText`.
+function graphemeColToCodeUnits(lineText: string, col: number): number {
+  let codeUnits = 0;
+  let count = 0;
+  for (const seg of segmenter.segment(lineText)) {
+    if (count >= col) break;
+    codeUnits += seg.segment.length;
+    count++;
+  }
+  return codeUnits;
+}
+
+// Convert grapheme-column position to CM code unit offset.
+// row: 0-indexed line number. col: 0-indexed grapheme cluster offset within that line.
+export function rowColToPos(state: EditorState, row: number, col: number): number {
+  if (row < 0) return 0;
+  if (row >= state.doc.lines) return state.doc.length;
+
+  const line = state.doc.line(row + 1); // CM lines are 1-indexed
+  const codeUnits = graphemeColToCodeUnits(line.text, col);
+  return line.from + codeUnits;
+}
+
+// Convert CM code unit offset to grapheme (row, col).
+export function posToRowCol(state: EditorState, pos: number): CursorPos {
+  const clampedPos = Math.max(0, Math.min(pos, state.doc.length));
+  const lineInfo = state.doc.lineAt(clampedPos);
+  const row = lineInfo.number - 1; // convert to 0-indexed
+  const offsetInLine = clampedPos - lineInfo.from;
+
+  // Count grapheme clusters up to offsetInLine code units
+  let col = 0;
+  let codeUnits = 0;
+  for (const seg of segmenter.segment(lineInfo.text)) {
+    if (codeUnits >= offsetInLine) break;
+    codeUnits += seg.segment.length;
+    col++;
+  }
+  return { row, col };
+}
+
+// ── Prose operations ───────────────────────────────────────────────────────
+
+// Insert `text` at the grapheme cursor position. Returns new EditorState.
+export function proseInsert(
+  state: EditorState,
+  cursor: CursorPos,
+  text: string,
+): EditorState {
+  const pos = rowColToPos(state, cursor.row, cursor.col);
+  return state.update({
+    changes: { from: pos, insert: text },
+    selection: { anchor: pos + text.length },
+    userEvent: "input",
+  }).state;
+}
+
+// Delete one grapheme cluster before the cursor (Backspace). Returns new EditorState.
+export function proseDeleteBefore(
+  state: EditorState,
+  cursor: CursorPos,
+): EditorState {
+  if (cursor.row === 0 && cursor.col === 0) return state;
+
+  const pos = rowColToPos(state, cursor.row, cursor.col);
+  const lineInfo = state.doc.lineAt(pos);
+  let prevClusterStart: number;
+
+  if (pos === lineInfo.from) {
+    // At line start: delete the preceding newline (merge with previous line)
+    prevClusterStart = pos - 1;
+  } else {
+    // Find start of the grapheme cluster immediately before pos
+    const textBefore = lineInfo.text.slice(0, pos - lineInfo.from);
+    const clusters = [...segmenter.segment(textBefore)];
+    const lastCluster = clusters[clusters.length - 1];
+    prevClusterStart = pos - lastCluster.segment.length;
+  }
+
+  return state.update({
+    changes: { from: prevClusterStart, to: pos },
+    selection: { anchor: prevClusterStart },
+    userEvent: "delete.backward",
+  }).state;
+}
+
+// Move cursor to the given grapheme position without modifying the doc.
+export function moveCursorTo(
+  state: EditorState,
+  cursor: CursorPos,
+): EditorState {
+  const pos = rowColToPos(state, cursor.row, cursor.col);
+  return state.update({ selection: { anchor: pos } }).state;
+}
+
+// ── Frame operations ───────────────────────────────────────────────────────
+
+export function applyMoveFrame(
+  state: EditorState,
+  id: string,
+  dx: number,
+  dy: number,
+): EditorState {
+  return state.update({
+    effects: moveFrameEffect.of({ id, dx, dy }),
+    annotations: Transaction.addToHistory.of(true),
+  }).state;
+}
+
+export function applyResizeFrame(
+  state: EditorState,
+  id: string,
+  w: number,
+  h: number,
+  charWidth: number,
+  charHeight: number,
+): EditorState {
+  return state.update({
+    effects: resizeFrameEffect.of({ id, w, h, charWidth, charHeight }),
+    annotations: Transaction.addToHistory.of(true),
+  }).state;
+}
+
+export function applyAddFrame(state: EditorState, frame: Frame): EditorState {
+  return state.update({
+    effects: addFrameEffect.of(frame),
+    annotations: Transaction.addToHistory.of(true),
+  }).state;
+}
+
+export function applyDeleteFrame(state: EditorState, id: string): EditorState {
+  return state.update({
+    effects: deleteFrameEffect.of({ id }),
+    annotations: Transaction.addToHistory.of(true),
+  }).state;
+}
+
+export function setTool(state: EditorState, tool: ToolName): EditorState {
+  // No addToHistory — tool changes are transient UI state, not undoable.
+  return state.update({
+    effects: setToolEffect.of(tool),
+  }).state;
+}
+
+// ── Undo / Redo ────────────────────────────────────────────────────────────
+//
+// CM's `undo`/`redo` from @codemirror/commands are designed to take an
+// EditorView (which has `.state` and `.dispatch`). We have no view in headless
+// tests. The fake view approach satisfies the `CommandTarget` interface
+// (which requires only `{ state, dispatch }`), and is the standard pattern
+// used in CM's own headless test suite.
+//
+// If undo/redo finds nothing to apply, dispatch is never called and `next`
+// returns unchanged — correctly a no-op.
+
+export function editorUndo(state: EditorState): EditorState {
+  let next = state;
+  const fakeView = {
+    state,
+    dispatch(tr: Transaction) {
+      next = tr.state;
+    },
+  };
+  undo(fakeView as Parameters<typeof undo>[0]);
+  return next;
+}
+
+export function editorRedo(state: EditorState): EditorState {
+  let next = state;
+  const fakeView = {
+    state,
+    dispatch(tr: Transaction) {
+      next = tr.state;
+    },
+  };
+  redo(fakeView as Parameters<typeof redo>[0]);
+  return next;
+}
 ```
 
-**Commit:** `chore: install @codemirror/state, @codemirror/commands, zustand, zundo`
+### 1.3 Write failing tests first — scaffold
 
----
-
-## Task 1 — `src/editorState.ts` + `src/editorState.test.ts`
-
-### 1a. Write failing tests first
-
-File: `src/editorState.test.ts`
-
-All tests run headlessly under vitest with no jsdom, no DOM mocks needed.
-`@codemirror/state` is a pure data structure.
+**File:** `src/editorState.test.ts`
 
 ```typescript
 import { describe, it, expect } from "vitest";
 import {
-  createProseState,
+  createEditorState,
+  getDoc,
+  getFrames,
+  getTool,
+  getCursor,
+  getRegions,
+  getProseParts,
   proseInsert,
-  proseDelete,
-  proseCursorTo,
-  proseUndo,
-  proseRedo,
+  proseDeleteBefore,
+  moveCursorTo,
   rowColToPos,
   posToRowCol,
-  getProseText,
-  getCursorPos,
+  applyMoveFrame,
+  applyResizeFrame,
+  applyAddFrame,
+  applyDeleteFrame,
+  setTool,
+  editorUndo,
+  editorRedo,
+  undoDepth,
+  redoDepth,
+  setRegionsEffect,
+  setProsePartsEffect,
+  type ProsePart,
 } from "./editorState";
-```
-
-#### Group 1 — createProseState
-
-```
-it("creates state with given text")
-  createProseState("Hello\nWorld")
-  getProseText(state) === "Hello\nWorld"
-
-it("creates state with empty string")
-  createProseState("")
-  getProseText(state) === ""
-
-it("initial cursor is at position 0")
-  getCursorPos(state) === 0
-```
-
-#### Group 2 — rowColToPos
-
-These are the critical correctness tests. Test them against `state.doc` directly.
-
-```
-it("row 0, col 0 → pos 0 for any text")
-  rowColToPos(state.doc, 0, 0) === 0
-
-it("row 0, col 5 → pos 5 for 'Hello\\nWorld'")
-  state = createProseState("Hello\nWorld")
-  rowColToPos(state.doc, 0, 5) === 5
-
-it("row 1, col 0 → pos 6 for 'Hello\\nWorld'")
-  // 'Hello' is 5 chars, then \n at pos 5, so 'World' starts at pos 6
-  rowColToPos(state.doc, 1, 0) === 6
-
-it("row 1, col 3 → pos 9 for 'Hello\\nWorld'")
-  rowColToPos(state.doc, 1, 3) === 9
-
-it("row 0, col 0 → pos 0 for empty string")
-  state = createProseState("")
-  rowColToPos(state.doc, 0, 0) === 0
-
-it("row 2, col 0 for three-line text")
-  state = createProseState("a\nb\nc")
-  // line 1: "a" (from=0), line 2: "b" (from=2), line 3: "c" (from=4)
-  rowColToPos(state.doc, 2, 0) === 4
-
-it("col at end of line returns pos at end before newline")
-  state = createProseState("Hello\nWorld")
-  rowColToPos(state.doc, 0, 5) === 5  // 'Hello'.length === 5
-
-it("empty line in the middle")
-  state = createProseState("a\n\nc")
-  // line 1: "a" (from=0,to=1), line 2: "" (from=2,to=2), line 3: "c" (from=3,to=4)
-  rowColToPos(state.doc, 1, 0) === 2
-  rowColToPos(state.doc, 2, 0) === 3
-```
-
-#### Group 3 — posToRowCol
-
-```
-it("pos 0 → row 0, col 0")
-  state = createProseState("Hello\nWorld")
-  posToRowCol(state.doc, 0) deepEquals { row: 0, col: 0 }
-
-it("pos 5 → row 0, col 5 (end of first line)")
-  posToRowCol(state.doc, 5) deepEquals { row: 0, col: 5 }
-
-it("pos 6 → row 1, col 0 (start of second line)")
-  posToRowCol(state.doc, 6) deepEquals { row: 1, col: 0 }
-
-it("pos 9 → row 1, col 3")
-  posToRowCol(state.doc, 9) deepEquals { row: 1, col: 3 }
-
-it("round-trip: rowColToPos → posToRowCol is identity")
-  state = createProseState("Hello\nWorld\nFoo")
-  for each (row, col) in [(0,0),(0,3),(0,5),(1,0),(1,2),(2,0),(2,3)]:
-    pos = rowColToPos(state.doc, row, col)
-    result = posToRowCol(state.doc, pos)
-    expect(result).toEqual({ row, col })
-```
-
-#### Group 4 — proseInsert
-
-```
-it("inserts char at pos, returns new state")
-  state = createProseState("Hello")
-  state2 = proseInsert(state, 5, "!")
-  getProseText(state2) === "Hello!"
-
-it("original state is unchanged (immutability)")
-  getProseText(state) === "Hello"
-
-it("inserts at beginning")
-  state2 = proseInsert(state, 0, "X")
-  getProseText(state2) === "XHello"
-
-it("inserts newline — increases line count")
-  state = createProseState("Hello World")
-  state2 = proseInsert(state, 5, "\n")
-  getProseText(state2) === "Hello\n World"
-  state2.doc.lines === 2
-
-it("cursor advances past inserted text")
-  state = createProseState("Hello")
-  state2 = proseInsert(state, 3, "X")
-  // CM selection anchor/head moves to pos 4
-  getCursorPos(state2) === 4
-```
-
-#### Group 5 — proseDelete
-
-```
-it("deletes range from, to (exclusive)")
-  state = createProseState("Hello World")
-  state2 = proseDelete(state, 5, 6)   // delete the space
-  getProseText(state2) === "HelloWorld"
-
-it("deletes across newline — merges lines")
-  state = createProseState("Hello\nWorld")
-  state2 = proseDelete(state, 5, 6)   // delete the \n
-  getProseText(state2) === "HelloWorld"
-  state2.doc.lines === 1
-
-it("delete from=to is no-op (empty range)")
-  state = createProseState("Hello")
-  state2 = proseDelete(state, 2, 2)
-  getProseText(state2) === "Hello"
-
-it("cursor moves to 'from' position after delete")
-  state = createProseState("Hello World")
-  state2 = proseDelete(state, 3, 8)
-  getCursorPos(state2) === 3
-```
-
-#### Group 6 — proseCursorTo
-
-```
-it("moves cursor to given pos")
-  state = createProseState("Hello\nWorld")
-  state2 = proseCursorTo(state, 7)
-  getCursorPos(state2) === 7
-
-it("cursor at pos 0")
-  state2 = proseCursorTo(state, 0)
-  getCursorPos(state2) === 0
-
-it("cursor at end of doc")
-  state = createProseState("Hello")
-  state2 = proseCursorTo(state, 5)
-  getCursorPos(state2) === 5
-
-it("does not change text")
-  state2 = proseCursorTo(state, 3)
-  getProseText(state2) === getProseText(state)
-```
-
-#### Group 7 — proseUndo / proseRedo
-
-```
-it("undo reverts an insert")
-  state0 = createProseState("Hello")
-  state1 = proseInsert(state0, 5, "!")
-  state2 = proseUndo(state1)
-  getProseText(state2) === "Hello"
-
-it("undo is no-op on fresh state")
-  state = createProseState("Hello")
-  state2 = proseUndo(state)
-  getProseText(state2) === "Hello"
-
-it("redo re-applies after undo")
-  state0 = createProseState("Hello")
-  state1 = proseInsert(state0, 5, "!")
-  state2 = proseUndo(state1)
-  state3 = proseRedo(state2)
-  getProseText(state3) === "Hello!"
-
-it("redo is no-op if nothing to redo")
-  state = createProseState("Hello")
-  state2 = proseRedo(state)
-  getProseText(state2) === "Hello"
-
-it("undo multiple inserts in sequence")
-  state0 = createProseState("")
-  state1 = proseInsert(state0, 0, "A")
-  state2 = proseInsert(state1, 1, "B")
-  state3 = proseInsert(state2, 2, "C")
-  // CM history batches same-direction inserts unless newGroup is forced.
-  // After undoing all: should reach ""
-  let s = state3
-  s = proseUndo(s); s = proseUndo(s); s = proseUndo(s)
-  getProseText(s) === ""
-
-it("undo a delete")
-  state0 = createProseState("Hello")
-  state1 = proseDelete(state0, 0, 1)
-  state2 = proseUndo(state1)
-  getProseText(state2) === "Hello"
-```
-
-#### Group 8 — integration: proseCursor.ts equivalence
-
-These tests confirm that `proseInsert`/`proseDelete` + position converters
-produce identical results to the existing `proseCursor.ts` functions, so the
-new module is a drop-in replacement.
-
-```
-it("insertChar equivalence: single char")
-  old = insertChar("Hello world", { row:0, col:5 }, "!")
-  // new approach:
-  state = createProseState("Hello world")
-  pos = rowColToPos(state.doc, 0, 5)
-  state2 = proseInsert(state, pos, "!")
-  posToRowCol(state2.doc, getCursorPos(state2)) deepEquals old.cursor
-  getProseText(state2) === old.text
-
-it("insertChar equivalence: newline")
-  old = insertChar("Hello world", { row:0, col:5 }, "\n")
-  state = createProseState("Hello world")
-  pos = rowColToPos(state.doc, 0, 5)
-  state2 = proseInsert(state, pos, "\n")
-  posToRowCol(state2.doc, getCursorPos(state2)) deepEquals old.cursor
-  getProseText(state2) === old.text
-
-it("deleteChar equivalence: backspace mid-line")
-  old = deleteChar("Hello", { row:0, col:5 })
-  state = createProseState("Hello")
-  pos = rowColToPos(state.doc, 0, 5)
-  state2 = proseDelete(state, pos-1, pos)
-  posToRowCol(state2.doc, getCursorPos(state2)) deepEquals old.cursor
-  getProseText(state2) === old.text
-
-it("deleteChar equivalence: merge lines")
-  old = deleteChar("Line 1\nLine 2", { row:1, col:0 })
-  state = createProseState("Line 1\nLine 2")
-  pos = rowColToPos(state.doc, 1, 0)
-  state2 = proseDelete(state, pos-1, pos)
-  posToRowCol(state2.doc, getCursorPos(state2)) deepEquals old.cursor
-  getProseText(state2) === old.text
-```
-
-Run tests — all fail (module doesn't exist yet):
-```bash
-npm test -- editorState
-```
-
-### 1b. Implement `src/editorState.ts`
-
-```typescript
-import { EditorState, StateEffect } from "@codemirror/state";
-import { history, undo, redo } from "@codemirror/commands";
-import type { Text } from "@codemirror/state";
-
-export type { Text };
-
-export interface CursorPos {
-  row: number; // 0-indexed source line
-  col: number; // 0-indexed grapheme offset within line
-}
-```
-
-**`rowColToPos(doc: Text, row: number, col: number): number`**
-
-```typescript
-export function rowColToPos(doc: Text, row: number, col: number): number {
-  // doc.line() is 1-indexed; row is 0-indexed
-  const line = doc.line(row + 1);
-  return line.from + col;
-}
-```
-
-Validate: `row` must be in `[0, doc.lines - 1]`. `col` must be in
-`[0, line.length]`. Throw `RangeError` with context on violation.
-
-**`posToRowCol(doc: Text, pos: number): CursorPos`**
-
-```typescript
-export function posToRowCol(doc: Text, pos: number): CursorPos {
-  const line = doc.lineAt(pos);
-  return { row: line.number - 1, col: pos - line.from };
-}
-```
-
-**`createProseState(text: string): EditorState`**
-
-```typescript
-export function createProseState(text: string): EditorState {
-  return EditorState.create({
-    doc: text,
-    extensions: [history()],
-  });
-}
-```
-
-**`getProseText(state: EditorState): string`**
-
-```typescript
-export function getProseText(state: EditorState): string {
-  return state.doc.toString();
-}
-```
-
-**`getCursorPos(state: EditorState): number`**
-
-```typescript
-export function getCursorPos(state: EditorState): number {
-  return state.selection.main.head;
-}
-```
-
-**`proseInsert(state: EditorState, pos: number, text: string): EditorState`**
-
-```typescript
-export function proseInsert(state: EditorState, pos: number, text: string): EditorState {
-  const tr = state.update({
-    changes: { from: pos, insert: text },
-    selection: { anchor: pos + text.length },
-    // Each call creates a separate history entry so undo works char-by-char
-    // (or batched — CM history coalesces adjacent inserts automatically).
-    userEvent: "input",
-  });
-  return tr.state;
-}
-```
-
-**`proseDelete(state: EditorState, from: number, to: number): EditorState`**
-
-```typescript
-export function proseDelete(state: EditorState, from: number, to: number): EditorState {
-  if (from === to) return state;
-  const tr = state.update({
-    changes: { from, to },
-    selection: { anchor: from },
-    userEvent: "delete",
-  });
-  return tr.state;
-}
-```
-
-**`proseCursorTo(state: EditorState, pos: number): EditorState`**
-
-```typescript
-export function proseCursorTo(state: EditorState, pos: number): EditorState {
-  return state.update({
-    selection: { anchor: pos },
-  }).state;
-}
-```
-
-**`proseUndo(state: EditorState): EditorState`**
-
-CM's `undo` command expects a `CommandTarget` (`{ state, dispatch }`). To use
-it headlessly, provide a no-op dispatch and capture the new state via a
-dispatch shim:
-
-```typescript
-export function proseUndo(state: EditorState): EditorState {
-  let next = state;
-  undo({ state, dispatch: (tr) => { next = tr.state; } });
-  return next;
-}
-```
-
-**`proseRedo(state: EditorState): EditorState`**
-
-```typescript
-export function proseRedo(state: EditorState): EditorState {
-  let next = state;
-  redo({ state, dispatch: (tr) => { next = tr.state; } });
-  return next;
-}
-```
-
-**Exports summary** — `editorState.ts` exports:
-- `CursorPos` (type, re-exported for consumers)
-- `createProseState`
-- `getProseText`
-- `getCursorPos`
-- `rowColToPos`
-- `posToRowCol`
-- `proseInsert`
-- `proseDelete`
-- `proseCursorTo`
-- `proseUndo`
-- `proseRedo`
-
-**File size target:** ≤60 lines.
-
-### 1c. Verify tests pass
-
-```bash
-npm test -- editorState
-```
-
-All tests in Groups 1–8 must pass. If the undo/multi-insert test (Group 7,
-"undo multiple inserts") fails because CM batches them into one history entry,
-fix it by adding `annotations: Transaction.userEvent.of("input.type")` and
-calling `proseInsert` with explicit `newGroupDelay: 0` or by marking each
-transaction as a distinct history entry using `isolateHistory` annotation.
-Do not work around this by adjusting the test — fix the implementation.
-
-### 1d. Commit
-
-```bash
-git add src/editorState.ts src/editorState.test.ts
-git commit -m "feat: editorState.ts — CM-backed prose state with undo/redo and position converters"
-```
-
----
-
-## Task 2 — `src/frameStore.ts` + `src/frameStore.test.ts`
-
-### Context: what state lives in frameStore
-
-From DemoV2, frame-related state that needs to move into zustand:
-- `framesRef` — `Frame[]`
-- `selectedRef` — `string | null`
-- `activeToolRef` / `activeTool` — `ToolName`
-- `dragRef` — ephemeral drag state (does NOT go in zustand — it's transient
-  interaction state, not undo-able. Keep in a separate ref or component state.)
-- `scrollTop` — owned by the scroll container DOM; pass in on paint, don't store
-
-The store shape:
-
-```typescript
-interface FrameStoreState {
-  frames: Frame[];
-  selectedId: string | null;
-  tool: ToolName;
-}
-```
-
-Actions (plain functions that call `set`):
-- `addFrame(frame: Frame): void`
-- `removeFrame(id: string): void`
-- `updateFrame(id: string, updater: (f: Frame) => Frame): void`
-- `selectFrame(id: string | null): void`
-- `setTool(tool: ToolName): void`
-- `undo(): void`
-- `redo(): void`
-
-**What goes in undo history:** `frames` mutations only — `addFrame`,
-`removeFrame`, `updateFrame`. Selecting a frame and changing tool are NOT
-undo-able (matches user expectation).
-
-### 2a. Write failing tests first
-
-File: `src/frameStore.test.ts`
-
-All tests run headlessly. `zustand` and `zundo` are pure JS — no DOM.
-Import the store in test mode using `create` directly, not the singleton.
-
-```typescript
-import { describe, it, expect, beforeEach } from "vitest";
-import { createFrameStore } from "./frameStore";
 import { createFrame } from "./frame";
+import type { Region } from "./regions";
 ```
 
-The store is created as a factory function `createFrameStore()` so tests get
-a fresh instance per test. The singleton export is a separate line at the
-bottom of frameStore.ts.
+Run: `npm test -- src/editorState.test.ts`
+Expected: compiles and imports succeed. (No test bodies yet — just ensure
+no TypeScript errors and the module resolves.)
 
-#### Group 1 — initial state
-
-```
-it("initial frames is empty array")
-it("initial selectedId is null")
-it("initial tool is 'select'")
-```
-
-#### Group 2 — addFrame
-
-```
-it("adds a frame to the frames array")
-  store = createFrameStore()
-  f = createFrame({ x:0, y:0, w:100, h:50 })
-  store.getState().addFrame(f)
-  store.getState().frames.length === 1
-  store.getState().frames[0].id === f.id
-
-it("adds multiple frames")
-  add f1, f2, f3
-  frames.length === 3
-
-it("frames array is replaced (immutable update)")
-  ref1 = store.getState().frames
-  addFrame(f1)
-  ref2 = store.getState().frames
-  ref1 !== ref2
-```
-
-#### Group 3 — removeFrame
-
-```
-it("removes frame by id")
-  add f1, f2; remove f1
-  frames.length === 1; frames[0].id === f2.id
-
-it("no-op if id not found")
-  add f1; remove "nonexistent"
-  frames.length === 1
-
-it("removes selected frame and clears selection")
-  add f1; selectFrame(f1.id); removeFrame(f1.id)
-  selectedId === null
-
-it("removing non-selected frame does not clear selection")
-  add f1, f2; selectFrame(f1.id); removeFrame(f2.id)
-  selectedId === f1.id
-```
-
-#### Group 4 — updateFrame
-
-```
-it("updates matching frame by id")
-  add f1 at x=0; updateFrame(f1.id, f => ({...f, x:50}))
-  frames[0].x === 50
-
-it("no-op if id not found")
-  add f1; updateFrame("bad-id", f => f)
-  frames[0] === f1  (same reference)
-
-it("returns new array reference on update")
-  add f1; ref1 = frames
-  updateFrame(f1.id, f => f)
-  ref2 = frames
-  ref1 !== ref2
-
-it("updates frame at correct position in array")
-  add f1, f2, f3; update f2
-  frames[0] === f1; frames[2] === f3
-```
-
-#### Group 5 — selectFrame
-
-```
-it("sets selectedId")
-  add f1; selectFrame(f1.id)
-  selectedId === f1.id
-
-it("clears selection with null")
-  add f1; selectFrame(f1.id); selectFrame(null)
-  selectedId === null
-
-it("select is not undo-able")
-  add f1; selectFrame(f1.id); undo()
-  selectedId === null  (undo removed the addFrame, not the select)
-  // Actually: undo() removes addFrame → frames=[], selectedId should also clear
-  // because the frame no longer exists. Test this:
-  store.getState().frames.length === 0
-  store.getState().selectedId === null
-```
-
-**Note on the last test:** after undo removes `addFrame`, `selectedId` may
-still point to the now-deleted frame id. `frameStore.ts` must handle this:
-either zundo's `onSave` callback clears the selection, or the `undo()` action
-explicitly resets `selectedId` if the previously-selected frame is no longer
-in the restored frames array.
-
-#### Group 6 — setTool
-
-```
-it("sets tool")
-  setTool("rect")
-  tool === "rect"
-
-it("tool is not undo-able")
-  setTool("rect"); undo()
-  tool === "rect"  (undo doesn't affect tool)
-```
-
-#### Group 7 — undo / redo
-
-```
-it("undo reverts addFrame")
-  add f1; undo()
-  frames.length === 0
-
-it("redo re-adds after undo")
-  add f1; undo(); redo()
-  frames.length === 1
-  frames[0].id === f1.id
-
-it("undo is no-op on fresh store")
-  undo()
-  frames.length === 0  (no crash, no change)
-
-it("redo is no-op if nothing to redo")
-  add f1; redo()
-  frames.length === 1  (no crash, no change)
-
-it("undo reverts removeFrame")
-  add f1; remove f1; undo()
-  frames.length === 1
-  frames[0].id === f1.id
-
-it("undo reverts updateFrame")
-  add f1 at x=0; update f1 to x=50; undo()
-  frames[0].x === 0
-
-it("redo re-applies updateFrame")
-  add f1 at x=0; update f1 to x=50; undo(); redo()
-  frames[0].x === 50
-
-it("undo multiple operations")
-  add f1; add f2; add f3
-  undo(); frames.length === 2
-  undo(); frames.length === 1
-  undo(); frames.length === 0
-
-it("redo after multiple undos")
-  add f1; add f2
-  undo(); undo()
-  redo(); frames.length === 1
-  redo(); frames.length === 2
-
-it("new action after undo clears redo stack")
-  add f1; undo(); add f2
-  redo()  // nothing to redo
-  frames.length === 1
-  frames[0].id === f2.id
-```
-
-Run tests — all fail:
-```bash
-npm test -- frameStore
-```
-
-### 2b. Implement `src/frameStore.ts`
-
-#### Structure overview
+### 1.4 Add Task 1 tests to the file
 
 ```typescript
-import { createStore, type StoreApi } from "zustand/vanilla";
-import { temporal } from "zundo";
-import type { Frame } from "./frame";
-
-export type ToolName = "select" | "rect" | "line" | "text";
-
-interface FrameStoreState {
-  frames: Frame[];
-  selectedId: string | null;
-  tool: ToolName;
-  addFrame: (frame: Frame) => void;
-  removeFrame: (id: string) => void;
-  updateFrame: (id: string, updater: (f: Frame) => Frame) => void;
-  selectFrame: (id: string | null) => void;
-  setTool: (tool: ToolName) => void;
-  undo: () => void;
-  redo: () => void;
-}
-```
-
-#### zundo partialize
-
-Only `frames` participates in undo history. `selectedId` and `tool` are
-excluded via `partialize`:
-
-```typescript
-const store = createStore<FrameStoreState>()(
-  temporal(
-    (set, get) => ({
+describe("Task 1: createEditorState", () => {
+  it("creates state with prose doc", () => {
+    const state = createEditorState({
+      prose: "hello world",
       frames: [],
-      selectedId: null,
-      tool: "select" as ToolName,
-      addFrame: (frame) => set((s) => ({ frames: [...s.frames, frame] })),
-      removeFrame: (id) => set((s) => ({
-        frames: s.frames.filter((f) => f.id !== id),
-        selectedId: s.selectedId === id ? null : s.selectedId,
-      })),
-      updateFrame: (id, updater) => set((s) => ({
-        frames: s.frames.map((f) => f.id === id ? updater(f) : f),
-      })),
-      selectFrame: (id) => set({ selectedId: id }),
-      setTool: (tool) => set({ tool }),
-      undo: () => {
-        const temporalStore = (store as unknown as { temporal: StoreApi<{ undo: () => void }> }).temporal;
-        temporalStore.getState().undo();
-        // After undo, clear selection if selected frame no longer exists
-        const { frames, selectedId } = get();
-        if (selectedId !== null && !frames.find((f) => f.id === selectedId)) {
-          set({ selectedId: null });
-        }
-      },
-      redo: () => {
-        const temporalStore = (store as unknown as { temporal: StoreApi<{ redo: () => void }> }).temporal;
-        temporalStore.getState().redo();
-      },
-    }),
-    {
-      partialize: (state) => ({ frames: state.frames }),
-    },
-  ),
-);
+      regions: [],
+      proseParts: [],
+    });
+    expect(getDoc(state)).toBe("hello world");
+  });
+
+  it("stores initial frames", () => {
+    const f = createFrame({ x: 10, y: 20, w: 100, h: 50 });
+    const state = createEditorState({
+      prose: "",
+      frames: [f],
+      regions: [],
+      proseParts: [],
+    });
+    expect(getFrames(state)).toHaveLength(1);
+    expect(getFrames(state)[0].id).toBe(f.id);
+  });
+
+  it("default tool is select", () => {
+    const state = createEditorState({
+      prose: "",
+      frames: [],
+      regions: [],
+      proseParts: [],
+    });
+    expect(getTool(state)).toBe("select");
+  });
+
+  it("fresh state cursor is at (0,0)", () => {
+    const state = createEditorState({
+      prose: "abc",
+      frames: [],
+      regions: [],
+      proseParts: [],
+    });
+    expect(getCursor(state)).toEqual({ row: 0, col: 0 });
+  });
+});
 ```
 
-**Note on accessing `store.temporal`:** zundo attaches `.temporal` to the
-store reference. The exact API for vanilla zustand with zundo is:
-```typescript
-import { useStore } from "zustand/vanilla";
-const temporalState = (store as TemporalStore).temporal.getState();
-temporalState.undo();
-```
-Look up the exact accessor pattern from zundo 2.3 docs. The key is that
-`temporal` is a `StoreApi` attached to the outer store.
+Run: `npm test -- src/editorState.test.ts` — all 4 pass.
 
-#### Factory function for testing
-
-```typescript
-export function createFrameStore(): StoreApi<FrameStoreState> {
-  // identical creation logic, returns a fresh store
-  return createStore<FrameStoreState>()(temporal(...));
-}
-
-// Singleton for app use
-export const frameStore = createFrameStore();
-```
-
-#### Deriving helpers for consumers
-
-```typescript
-export function getFrames(store: StoreApi<FrameStoreState>): Frame[] {
-  return store.getState().frames;
-}
-```
-
-**File size target:** ≤80 lines (the temporal middleware setup is verbose).
-If it exceeds 80 lines, extract the `createTemporalStore` boilerplate into
-a helper.
-
-### 2c. Verify tests pass
+### 1.5 Commit
 
 ```bash
-npm test -- frameStore
-```
-
-If zundo's API for `undo`/`redo` inside a vanilla store differs from what's
-coded above, consult `node_modules/zundo/dist/index.js` to find the correct
-access pattern. Do not guess — read the source.
-
-### 2d. Commit
-
-```bash
-git add src/frameStore.ts src/frameStore.test.ts
-git commit -m "feat: frameStore.ts — zustand+zundo frame state with undo/redo"
+npm test -- src/editorState.test.ts
+git add src/editorState.ts src/editorState.test.ts package.json package-lock.json
+git commit -m "feat: install @codemirror/state + commands, scaffold editorState.ts with StateField/StateEffect"
 ```
 
 ---
 
-## Task 3 — Full suite regression check
+## Task 2: Prose operations (insert, delete, cursor movement)
 
-Run the full test suite to confirm nothing was broken:
+### 2.1 Add failing tests
+
+Append to the `describe` blocks in `src/editorState.test.ts`:
+
+```typescript
+describe("Task 2: Prose operations", () => {
+  describe("proseInsert", () => {
+    it("inserts characters at cursor position", () => {
+      let state = createEditorState({ prose: "hello", frames: [], regions: [], proseParts: [] });
+      state = proseInsert(state, { row: 0, col: 5 }, " world");
+      expect(getDoc(state)).toBe("hello world");
+    });
+
+    it("inserts at middle of line", () => {
+      let state = createEditorState({ prose: "hllo", frames: [], regions: [], proseParts: [] });
+      state = proseInsert(state, { row: 0, col: 1 }, "e");
+      expect(getDoc(state)).toBe("hello");
+    });
+
+    it("inserts a newline splitting the line", () => {
+      let state = createEditorState({ prose: "ab", frames: [], regions: [], proseParts: [] });
+      state = proseInsert(state, { row: 0, col: 1 }, "\n");
+      expect(getDoc(state)).toBe("a\nb");
+    });
+
+    it("advances cursor to end of inserted text", () => {
+      let state = createEditorState({ prose: "hello", frames: [], regions: [], proseParts: [] });
+      state = proseInsert(state, { row: 0, col: 5 }, "!");
+      expect(getCursor(state)).toEqual({ row: 0, col: 6 });
+    });
+
+    it("cursor after newline insert lands on new line col 0", () => {
+      let state = createEditorState({ prose: "ab", frames: [], regions: [], proseParts: [] });
+      state = proseInsert(state, { row: 0, col: 1 }, "\n");
+      expect(getCursor(state)).toEqual({ row: 1, col: 0 });
+    });
+  });
+
+  describe("proseDeleteBefore", () => {
+    it("deletes char before cursor", () => {
+      let state = createEditorState({ prose: "hello", frames: [], regions: [], proseParts: [] });
+      state = proseDeleteBefore(state, { row: 0, col: 5 });
+      expect(getDoc(state)).toBe("hell");
+    });
+
+    it("merges lines when cursor is at start of line", () => {
+      let state = createEditorState({ prose: "a\nb", frames: [], regions: [], proseParts: [] });
+      state = proseDeleteBefore(state, { row: 1, col: 0 });
+      expect(getDoc(state)).toBe("ab");
+      expect(getCursor(state)).toEqual({ row: 0, col: 1 });
+    });
+
+    it("does nothing at (0,0) — beginning of doc", () => {
+      let state = createEditorState({ prose: "hello", frames: [], regions: [], proseParts: [] });
+      const before = getDoc(state);
+      state = proseDeleteBefore(state, { row: 0, col: 0 });
+      expect(getDoc(state)).toBe(before);
+    });
+
+    it("moves cursor back one grapheme after delete", () => {
+      let state = createEditorState({ prose: "abc", frames: [], regions: [], proseParts: [] });
+      state = proseDeleteBefore(state, { row: 0, col: 3 });
+      expect(getCursor(state)).toEqual({ row: 0, col: 2 });
+    });
+  });
+
+  describe("moveCursorTo", () => {
+    it("sets cursor without changing doc", () => {
+      let state = createEditorState({ prose: "hello\nworld", frames: [], regions: [], proseParts: [] });
+      state = moveCursorTo(state, { row: 1, col: 3 });
+      expect(getDoc(state)).toBe("hello\nworld");
+      expect(getCursor(state)).toEqual({ row: 1, col: 3 });
+    });
+  });
+
+  // NOTE: These equivalence tests are deleted in Phase 7 when proseCursor.ts is removed.
+  describe("equivalence with proseCursor.ts behavior", () => {
+    it("proseInsert matches insertChar result on ASCII text", async () => {
+      const { insertChar } = await import("./proseCursor");
+      const text = "hello world";
+      const cursor = { row: 0, col: 5 };
+
+      const old = insertChar(text, cursor, "!");
+      let state = createEditorState({ prose: text, frames: [], regions: [], proseParts: [] });
+      state = proseInsert(state, cursor, "!");
+      const newCursor = getCursor(state);
+
+      expect(getDoc(state)).toBe(old.text);
+      expect(newCursor).toEqual(old.cursor);
+    });
+
+    it("proseDeleteBefore matches deleteChar result on ASCII text", async () => {
+      const { deleteChar } = await import("./proseCursor");
+      const text = "hello world";
+      const cursor = { row: 0, col: 5 };
+
+      const old = deleteChar(text, cursor);
+      let state = createEditorState({ prose: text, frames: [], regions: [], proseParts: [] });
+      state = proseDeleteBefore(state, cursor);
+      const newCursor = getCursor(state);
+
+      expect(getDoc(state)).toBe(old.text);
+      expect(newCursor).toEqual(old.cursor);
+    });
+
+    it("proseDeleteBefore at line start matches deleteChar line-merge", async () => {
+      const { deleteChar } = await import("./proseCursor");
+      const text = "foo\nbar";
+      const cursor = { row: 1, col: 0 };
+
+      const old = deleteChar(text, cursor);
+      let state = createEditorState({ prose: text, frames: [], regions: [], proseParts: [] });
+      state = proseDeleteBefore(state, cursor);
+
+      expect(getDoc(state)).toBe(old.text);
+      expect(getCursor(state)).toEqual(old.cursor);
+    });
+  });
+});
+```
+
+Run: `npm test -- src/editorState.test.ts` — all pass.
+
+### 2.2 Commit
+
+```bash
+npm test -- src/editorState.test.ts
+git add src/editorState.test.ts
+git commit -m "test: prose insert/delete/cursor with equivalence checks against proseCursor.ts"
+```
+
+---
+
+## Task 3: Frame operations via StateEffect
+
+### 3.1 Add failing tests
+
+Append to `src/editorState.test.ts`:
+
+```typescript
+describe("Task 3: Frame operations", () => {
+  const CHAR_W = 10;
+  const CHAR_H = 20;
+
+  function stateWithFrame() {
+    const f = createFrame({ x: 100, y: 200, w: 80, h: 40 });
+    const state = createEditorState({
+      prose: "some prose",
+      frames: [f],
+      regions: [],
+      proseParts: [],
+    });
+    return { state, frame: f };
+  }
+
+  describe("applyMoveFrame", () => {
+    it("moves a frame by delta", () => {
+      const { state, frame } = stateWithFrame();
+      const next = applyMoveFrame(state, frame.id, 10, -20);
+      expect(getFrames(next)[0].x).toBe(110);
+      expect(getFrames(next)[0].y).toBe(180);
+    });
+
+    it("leaves other frames unchanged", () => {
+      const f1 = createFrame({ x: 0, y: 0, w: 50, h: 50 });
+      const f2 = createFrame({ x: 100, y: 100, w: 50, h: 50 });
+      const state = createEditorState({ prose: "", frames: [f1, f2], regions: [], proseParts: [] });
+      const next = applyMoveFrame(state, f1.id, 5, 5);
+      expect(getFrames(next)[1].x).toBe(100);
+      expect(getFrames(next)[1].y).toBe(100);
+    });
+
+    it("does nothing for an unknown frame id", () => {
+      const { state } = stateWithFrame();
+      const next = applyMoveFrame(state, "nonexistent", 10, 10);
+      expect(getFrames(next)).toEqual(getFrames(state));
+    });
+  });
+
+  describe("applyResizeFrame", () => {
+    it("resizes a frame to new dimensions", () => {
+      const { state, frame } = stateWithFrame();
+      const next = applyResizeFrame(state, frame.id, 200, 100, CHAR_W, CHAR_H);
+      expect(getFrames(next)[0].w).toBe(200);
+      expect(getFrames(next)[0].h).toBe(100);
+    });
+
+    it("enforces minimum size (2 chars × 2 chars)", () => {
+      const { state, frame } = stateWithFrame();
+      // minW = 2 * CHAR_W = 20, minH = 2 * CHAR_H = 40
+      const next = applyResizeFrame(state, frame.id, 5, 5, CHAR_W, CHAR_H);
+      expect(getFrames(next)[0].w).toBe(20);
+      expect(getFrames(next)[0].h).toBe(40);
+    });
+
+    it("does not change position, only size", () => {
+      const { state, frame } = stateWithFrame();
+      const next = applyResizeFrame(state, frame.id, 200, 100, CHAR_W, CHAR_H);
+      expect(getFrames(next)[0].x).toBe(frame.x);
+      expect(getFrames(next)[0].y).toBe(frame.y);
+    });
+  });
+
+  describe("applyAddFrame", () => {
+    it("appends a frame to an empty list", () => {
+      const state = createEditorState({ prose: "", frames: [], regions: [], proseParts: [] });
+      const f = createFrame({ x: 0, y: 0, w: 50, h: 50 });
+      const next = applyAddFrame(state, f);
+      expect(getFrames(next)).toHaveLength(1);
+      expect(getFrames(next)[0].id).toBe(f.id);
+    });
+
+    it("appends to existing frames without replacing them", () => {
+      const f1 = createFrame({ x: 0, y: 0, w: 50, h: 50 });
+      const state = createEditorState({ prose: "", frames: [f1], regions: [], proseParts: [] });
+      const f2 = createFrame({ x: 100, y: 100, w: 50, h: 50 });
+      const next = applyAddFrame(state, f2);
+      expect(getFrames(next)).toHaveLength(2);
+      expect(getFrames(next)[0].id).toBe(f1.id);
+      expect(getFrames(next)[1].id).toBe(f2.id);
+    });
+  });
+
+  describe("applyDeleteFrame", () => {
+    it("removes a frame by id", () => {
+      const { state, frame } = stateWithFrame();
+      const next = applyDeleteFrame(state, frame.id);
+      expect(getFrames(next)).toHaveLength(0);
+    });
+
+    it("does nothing for an unknown id", () => {
+      const { state } = stateWithFrame();
+      const next = applyDeleteFrame(state, "unknown-id");
+      expect(getFrames(next)).toHaveLength(1);
+    });
+  });
+
+  describe("setTool", () => {
+    it("changes the active tool", () => {
+      const state = createEditorState({ prose: "", frames: [], regions: [], proseParts: [] });
+      const next = setTool(state, "rect");
+      expect(getTool(next)).toBe("rect");
+    });
+
+    it("changing tool does not affect frames", () => {
+      const { state, frame } = stateWithFrame();
+      const next = setTool(state, "line");
+      expect(getFrames(next)[0].id).toBe(frame.id);
+    });
+  });
+});
+```
+
+Run: `npm test -- src/editorState.test.ts` — all pass.
+
+### 3.2 Commit
+
+```bash
+git add src/editorState.test.ts
+git commit -m "test: frame move/resize/add/delete/setTool tests against editorState.ts"
+```
+
+---
+
+## Task 4: Unified undo/redo — single stack for prose AND frames
+
+This is the architectural proof test. It verifies the core promise: one CM
+`history()` extension undoes both text edits and frame mutations in the order
+they were applied, with no coordination layer needed.
+
+### 4.1 Add failing tests
+
+Append to `src/editorState.test.ts`:
+
+```typescript
+describe("Task 4: Unified undo/redo", () => {
+  it("undoes a prose insert", () => {
+    let state = createEditorState({ prose: "hello", frames: [], regions: [], proseParts: [] });
+    state = proseInsert(state, { row: 0, col: 5 }, " world");
+    expect(getDoc(state)).toBe("hello world");
+    state = editorUndo(state);
+    expect(getDoc(state)).toBe("hello");
+  });
+
+  it("redoes a prose insert after undo", () => {
+    let state = createEditorState({ prose: "hello", frames: [], regions: [], proseParts: [] });
+    state = proseInsert(state, { row: 0, col: 5 }, " world");
+    state = editorUndo(state);
+    state = editorRedo(state);
+    expect(getDoc(state)).toBe("hello world");
+  });
+
+  it("undoes a frame move, restoring original position", () => {
+    const f = createFrame({ x: 100, y: 200, w: 80, h: 40 });
+    let state = createEditorState({ prose: "", frames: [f], regions: [], proseParts: [] });
+    state = applyMoveFrame(state, f.id, 50, 50);
+    expect(getFrames(state)[0].x).toBe(150);
+    state = editorUndo(state);
+    expect(getFrames(state)[0].x).toBe(100);
+    expect(getFrames(state)[0].y).toBe(200);
+  });
+
+  it("undo chain: add frame → move frame → undo move → undo add", () => {
+    const f = createFrame({ x: 0, y: 0, w: 80, h: 40 });
+    let state = createEditorState({ prose: "", frames: [], regions: [], proseParts: [] });
+    state = applyAddFrame(state, f);          // history item 1: add
+    state = applyMoveFrame(state, f.id, 50, 50); // history item 2: move
+    expect(getFrames(state)[0].x).toBe(50);
+
+    state = editorUndo(state); // undo move
+    expect(getFrames(state)[0].x).toBe(0);
+    expect(getFrames(state)).toHaveLength(1); // still exists
+
+    state = editorUndo(state); // undo add
+    expect(getFrames(state)).toHaveLength(0);
+  });
+
+  // THE KEY TEST — this is the core architectural promise:
+  // type text → move frame → Cmd+Z undoes frame → Cmd+Z undoes text
+  it("interleaved: type text → move frame → undo frame → undo text → redo both", () => {
+    const f = createFrame({ x: 100, y: 200, w: 80, h: 40 });
+    let state = createEditorState({
+      prose: "initial",
+      frames: [f],
+      regions: [],
+      proseParts: [],
+    });
+
+    // Step 1: type " text" appended to prose
+    state = proseInsert(state, { row: 0, col: 7 }, " text");
+    expect(getDoc(state)).toBe("initial text");
+
+    // Step 2: move the frame
+    state = applyMoveFrame(state, f.id, 40, 0);
+    expect(getFrames(state)[0].x).toBe(140);
+    expect(getDoc(state)).toBe("initial text"); // prose unchanged
+
+    // Step 3: Cmd+Z — most recent operation was frame move → frame reverts
+    state = editorUndo(state);
+    expect(getFrames(state)[0].x).toBe(100); // frame reverted to x=100
+    expect(getDoc(state)).toBe("initial text"); // prose still has the typed text
+
+    // Step 4: Cmd+Z again — next most recent was prose insert → text reverts
+    state = editorUndo(state);
+    expect(getDoc(state)).toBe("initial");
+    expect(getFrames(state)[0].x).toBe(100); // frame still at original
+
+    // Step 5: Cmd+Shift+Z — redo prose insert
+    state = editorRedo(state);
+    expect(getDoc(state)).toBe("initial text");
+    expect(getFrames(state)[0].x).toBe(100); // frame at original (only redid text)
+
+    // Step 6: Cmd+Shift+Z — redo frame move
+    state = editorRedo(state);
+    expect(getFrames(state)[0].x).toBe(140);
+    expect(getDoc(state)).toBe("initial text");
+  });
+
+  it("undoDepth is 0 on fresh state, >0 after an edit", () => {
+    let state = createEditorState({ prose: "a", frames: [], regions: [], proseParts: [] });
+    expect(undoDepth(state)).toBe(0);
+    state = proseInsert(state, { row: 0, col: 1 }, "b");
+    expect(undoDepth(state)).toBeGreaterThan(0);
+  });
+
+  it("redoDepth is 0 initially, >0 after undo", () => {
+    let state = createEditorState({ prose: "a", frames: [], regions: [], proseParts: [] });
+    state = proseInsert(state, { row: 0, col: 1 }, "b");
+    expect(redoDepth(state)).toBe(0);
+    state = editorUndo(state);
+    expect(redoDepth(state)).toBeGreaterThan(0);
+  });
+
+  it("undo is a no-op when the stack is empty", () => {
+    const state = createEditorState({ prose: "hello", frames: [], regions: [], proseParts: [] });
+    const next = editorUndo(state);
+    expect(getDoc(next)).toBe("hello");
+  });
+
+  it("redo is a no-op when nothing has been undone", () => {
+    let state = createEditorState({ prose: "hello", frames: [], regions: [], proseParts: [] });
+    state = proseInsert(state, { row: 0, col: 5 }, "!");
+    const next = editorRedo(state); // nothing to redo yet
+    expect(getDoc(next)).toBe("hello!");
+  });
+});
+```
+
+Run: `npm test -- src/editorState.test.ts` — all pass.
+
+### 4.2 Commit
+
+```bash
+npm test -- src/editorState.test.ts
+git add src/editorState.test.ts
+git commit -m "test: unified undo/redo stack covers prose + frame operations in interleaved order"
+```
+
+---
+
+## Task 5: Position converters — grapheme-aware
+
+These tests are the safety net against R1 from the master plan's risk register
+(grapheme vs code unit mismatch). Failures here would cause cursor drift with
+emoji, CJK text, or text with combining characters.
+
+### 5.1 Add failing tests
+
+Append to `src/editorState.test.ts`:
+
+```typescript
+describe("Task 5: Position converters — grapheme-aware", () => {
+  describe("rowColToPos / posToRowCol round-trip", () => {
+    it("round-trips on pure ASCII text", () => {
+      const state = createEditorState({
+        prose: "hello\nworld",
+        frames: [],
+        regions: [],
+        proseParts: [],
+      });
+      // Check every (row, col) combination
+      for (const [row, len] of [[0, 5], [1, 5]] as const) {
+        for (let col = 0; col <= len; col++) {
+          const pos = rowColToPos(state, row, col);
+          const back = posToRowCol(state, pos);
+          expect(back).toEqual({ row, col });
+        }
+      }
+    });
+
+    it("handles basic emoji — 🎉 is 1 grapheme, 2 UTF-16 code units", () => {
+      // "a🎉b": col 0='a', col 1='🎉', col 2='b', col 3=end
+      const state = createEditorState({ prose: "a🎉b", frames: [], regions: [], proseParts: [] });
+
+      expect(rowColToPos(state, 0, 0)).toBe(0); // before 'a'
+      expect(rowColToPos(state, 0, 1)).toBe(1); // after 'a' (1 code unit)
+      expect(rowColToPos(state, 0, 2)).toBe(3); // after '🎉' (2 code units for surrogate pair)
+      expect(rowColToPos(state, 0, 3)).toBe(4); // after 'b'
+
+      expect(posToRowCol(state, 0)).toEqual({ row: 0, col: 0 });
+      expect(posToRowCol(state, 1)).toEqual({ row: 0, col: 1 });
+      expect(posToRowCol(state, 3)).toEqual({ row: 0, col: 2 });
+      expect(posToRowCol(state, 4)).toEqual({ row: 0, col: 3 });
+    });
+
+    it("handles ZWJ emoji sequence — 👨‍👩‍👧‍👦 is 1 grapheme, many code units", () => {
+      // Family emoji: multiple code points joined by ZWJ (U+200D), all 1 grapheme
+      const family = "👨\u200D👩\u200D👧\u200D👦";
+      const familyCodeUnits = family.length; // UTF-16 length (varies by emoji)
+      const state = createEditorState({
+        prose: `${family}x`,
+        frames: [],
+        regions: [],
+        proseParts: [],
+      });
+
+      // col 0 = family emoji (1 grapheme), col 1 = 'x'
+      expect(rowColToPos(state, 0, 0)).toBe(0);
+      expect(rowColToPos(state, 0, 1)).toBe(familyCodeUnits);
+      expect(rowColToPos(state, 0, 2)).toBe(familyCodeUnits + 1);
+
+      expect(posToRowCol(state, 0)).toEqual({ row: 0, col: 0 });
+      expect(posToRowCol(state, familyCodeUnits)).toEqual({ row: 0, col: 1 });
+    });
+
+    it("handles combining marks — NFD ñ is 1 grapheme, 2 code units", () => {
+      // n (U+006E) + combining tilde (U+0303) = 2 code units but 1 grapheme
+      const nNFD = "n\u0303";
+      // "aÑb" in NFD form: 'a'=1 cu, 'ñ'=2 cu, 'b'=1 cu
+      const state = createEditorState({
+        prose: `a${nNFD}b`,
+        frames: [],
+        regions: [],
+        proseParts: [],
+      });
+
+      // col 0='a', col 1='ñ'(NFD), col 2='b'
+      expect(rowColToPos(state, 0, 0)).toBe(0);
+      expect(rowColToPos(state, 0, 1)).toBe(1); // after 'a'
+      expect(rowColToPos(state, 0, 2)).toBe(3); // after NFD ñ (2 code units)
+      expect(rowColToPos(state, 0, 3)).toBe(4); // after 'b'
+
+      expect(posToRowCol(state, 0)).toEqual({ row: 0, col: 0 });
+      expect(posToRowCol(state, 1)).toEqual({ row: 0, col: 1 });
+      expect(posToRowCol(state, 3)).toEqual({ row: 0, col: 2 });
+    });
+
+    it("handles multiline doc with emoji on multiple lines", () => {
+      const state = createEditorState({
+        prose: "🎉\nhello\n🌍world",
+        frames: [],
+        regions: [],
+        proseParts: [],
+      });
+      // Line 0: "🎉"       — 1 grapheme, 2 code units
+      // Line 1: "hello"    — 5 graphemes
+      // Line 2: "🌍world"  — 6 graphemes (🌍=1, world=5), 7 code units (🌍=2)
+
+      const cursor = { row: 2, col: 3 }; // after '🌍wo'
+      const pos = rowColToPos(state, cursor.row, cursor.col);
+      const back = posToRowCol(state, pos);
+      expect(back).toEqual(cursor);
+    });
+
+    it("clamps row below 0 to start of doc", () => {
+      const state = createEditorState({ prose: "abc", frames: [], regions: [], proseParts: [] });
+      expect(rowColToPos(state, -1, 0)).toBe(0);
+    });
+
+    it("clamps row beyond last line to end of doc", () => {
+      const state = createEditorState({ prose: "abc", frames: [], regions: [], proseParts: [] });
+      expect(rowColToPos(state, 999, 0)).toBe(3);
+    });
+
+    it("clamps col beyond line length to end of line", () => {
+      const state = createEditorState({ prose: "abc", frames: [], regions: [], proseParts: [] });
+      const pos = rowColToPos(state, 0, 999);
+      expect(pos).toBe(3);
+    });
+  });
+
+  describe("emoji round-trips through proseInsert/proseDeleteBefore", () => {
+    it("inserts text after emoji without corrupting doc", () => {
+      let state = createEditorState({ prose: "🎉", frames: [], regions: [], proseParts: [] });
+      // cursor at col 1 — after the emoji (which is 2 UTF-16 code units)
+      state = proseInsert(state, { row: 0, col: 1 }, "!");
+      expect(getDoc(state)).toBe("🎉!");
+      expect(getCursor(state)).toEqual({ row: 0, col: 2 });
+    });
+
+    it("backspace after emoji removes the entire grapheme, not half a surrogate", () => {
+      let state = createEditorState({ prose: "a🎉b", frames: [], regions: [], proseParts: [] });
+      // cursor at col 2 — between '🎉' and 'b'
+      state = proseDeleteBefore(state, { row: 0, col: 2 });
+      expect(getDoc(state)).toBe("ab");
+      expect(getCursor(state)).toEqual({ row: 0, col: 1 });
+    });
+
+    it("backspace after ZWJ family emoji removes entire sequence", () => {
+      const family = "👨\u200D👩\u200D👧\u200D👦";
+      let state = createEditorState({ prose: family, frames: [], regions: [], proseParts: [] });
+      // cursor at col 1 — after the family emoji
+      state = proseDeleteBefore(state, { row: 0, col: 1 });
+      expect(getDoc(state)).toBe("");
+      expect(getCursor(state)).toEqual({ row: 0, col: 0 });
+    });
+
+    it("proseInsert on second line respects row offset", () => {
+      let state = createEditorState({
+        prose: "line one\nline two",
+        frames: [],
+        regions: [],
+        proseParts: [],
+      });
+      state = proseInsert(state, { row: 1, col: 4 }, "X");
+      expect(getDoc(state)).toBe("line one\nlineX two");
+    });
+  });
+});
+```
+
+Run: `npm test -- src/editorState.test.ts` — all pass.
+
+### 5.2 Commit
+
+```bash
+npm test -- src/editorState.test.ts
+git add src/editorState.test.ts
+git commit -m "test: grapheme-aware position converter tests — emoji, ZWJ sequences, combining marks"
+```
+
+---
+
+## Task 6: Tool, regions, proseParts StateFields
+
+### 6.1 Add failing tests
+
+Append to `src/editorState.test.ts`:
+
+```typescript
+describe("Task 6: Tool, regions, proseParts StateFields", () => {
+  const mockRegion: Region = {
+    type: "prose",
+    startRow: 0,
+    endRow: 2,
+    text: "hello",
+  };
+
+  const mockProsePart: ProsePart = { startRow: 0, text: "hello" };
+
+  describe("regionsField", () => {
+    it("stores initial regions from createEditorState", () => {
+      const state = createEditorState({
+        prose: "",
+        frames: [],
+        regions: [mockRegion],
+        proseParts: [],
+      });
+      expect(getRegions(state)).toHaveLength(1);
+      expect(getRegions(state)[0]).toEqual(mockRegion);
+    });
+
+    it("setRegionsEffect replaces all regions", () => {
+      const state = createEditorState({
+        prose: "",
+        frames: [],
+        regions: [mockRegion],
+        proseParts: [],
+      });
+      const newRegion: Region = {
+        type: "wireframe",
+        startRow: 3,
+        endRow: 6,
+        text: "┌─┐\n│ │\n└─┘",
+      };
+      const next = state.update({ effects: setRegionsEffect.of([newRegion]) }).state;
+      expect(getRegions(next)).toHaveLength(1);
+      expect(getRegions(next)[0].type).toBe("wireframe");
+    });
+  });
+
+  describe("prosePartsField", () => {
+    it("stores initial proseParts from createEditorState", () => {
+      const state = createEditorState({
+        prose: "",
+        frames: [],
+        regions: [],
+        proseParts: [mockProsePart],
+      });
+      expect(getProseParts(state)).toHaveLength(1);
+      expect(getProseParts(state)[0]).toEqual(mockProsePart);
+    });
+
+    it("setProsePartsEffect replaces all parts", () => {
+      const state = createEditorState({
+        prose: "a",
+        frames: [],
+        regions: [],
+        proseParts: [{ startRow: 0, text: "a" }],
+      });
+      const updated: ProsePart[] = [
+        { startRow: 0, text: "a" },
+        { startRow: 5, text: "b" },
+      ];
+      const next = state.update({ effects: setProsePartsEffect.of(updated) }).state;
+      expect(getProseParts(next)).toHaveLength(2);
+    });
+  });
+
+  describe("toolField via setTool", () => {
+    it("cycles through all tool types correctly", () => {
+      let state = createEditorState({ prose: "", frames: [], regions: [], proseParts: [] });
+      for (const tool of ["rect", "line", "text", "select"] as const) {
+        state = setTool(state, tool);
+        expect(getTool(state)).toBe(tool);
+      }
+    });
+
+    it("tool change is NOT in the undo stack — undoing a text edit does not revert tool", () => {
+      // Tool is transient UI state. Cmd+Z should not switch your tool back.
+      let state = createEditorState({ prose: "a", frames: [], regions: [], proseParts: [] });
+      state = proseInsert(state, { row: 0, col: 1 }, "b"); // undoable
+      state = setTool(state, "rect");                       // NOT undoable
+      state = editorUndo(state);                            // should undo text, not tool
+      expect(getDoc(state)).toBe("a");
+      expect(getTool(state)).toBe("rect"); // tool stays as rect — it was not undone
+    });
+  });
+
+  describe("regions and proseParts persist across undo", () => {
+    it("prose undo does not reset regions", () => {
+      const state = createEditorState({
+        prose: "hello",
+        frames: [],
+        regions: [mockRegion],
+        proseParts: [mockProsePart],
+      });
+      let next = proseInsert(state, { row: 0, col: 5 }, " world");
+      next = editorUndo(next);
+      // Regions and proseParts are set by setRegionsEffect / setProsePartsEffect,
+      // not by text transactions, so they are NOT affected by undo.
+      expect(getRegions(next)).toHaveLength(1);
+      expect(getProseParts(next)).toHaveLength(1);
+    });
+  });
+});
+```
+
+Run: `npm test -- src/editorState.test.ts` — all pass.
+
+### 6.2 Commit
+
+```bash
+npm test -- src/editorState.test.ts
+git add src/editorState.test.ts
+git commit -m "test: tool/regions/proseParts StateField tests — tool not in undo stack"
+```
+
+---
+
+## Task 7: Full suite regression check
 
 ```bash
 npm test
 ```
 
-Expected: all pre-existing tests still pass (currently 376 + however many
-Phase 1–2 changes added). New tests from this phase: ~50 in editorState.test.ts
-+ ~40 in frameStore.test.ts.
+All 376 pre-existing tests must still pass. The new `editorState.test.ts` adds
+~55 tests. Target: 430+ total passing, 0 failing, 0 skipped.
 
-If any pre-existing test fails, fix it before committing. Do not skip tests.
+If any test in `harness.test.ts` or `corpus.test.ts` fails:
+1. Check whether `@codemirror/state` imported in the test environment affects globals.
+   It should not — both CM packages are pure ES modules with no side effects.
+2. If TypeScript errors arise from `Transaction` being used as a type in the
+   fake view, add `// @ts-expect-error — CommandTarget interface requires EditorView but our fake suffices`
+   with a justification comment. Do NOT use `@ts-ignore`.
 
-**Commit:** `test: verify full suite passes after Phase 3–4 additions`
+Final commit:
+
+```bash
+git add -A
+git commit -m "feat: Phase 3 complete — editorState.ts with CM StateField/StateEffect, unified undo stack"
+```
 
 ---
 
-## Task 4 — Wire up in DemoV2 (smoke check only, no behavior change)
+## Acceptance Criteria
 
-This is the ONLY DemoV2 change in Phase 3–4. It is a read-only smoke check:
-add the stores alongside existing refs without removing any refs yet.
-
-In `DemoV2.tsx`, after the existing ref declarations (around line 78):
-
-```typescript
-// Phase 3 shadow: editorState mirrors proseRef
-import { createProseState, rowColToPos, posToRowCol } from "./editorState";
-import { frameStore } from "./frameStore";
-
-// Inside DemoV2():
-const proseStateRef = useRef(createProseState(""));
-```
-
-In `loadDocument()`, after setting `proseRef.current`:
-```typescript
-proseStateRef.current = createProseState(proseText);
-```
-
-After each prose mutation (Backspace / Enter / char insert in the keydown
-handler), mirror the mutation into `proseStateRef`. Example for insert:
-```typescript
-const pos = rowColToPos(proseStateRef.current.doc, cursor.row, cursor.col);
-proseStateRef.current = proseInsert(proseStateRef.current, pos, e.key);
-```
-
-After each frame mutation (drag move, resize, draw, delete), mirror into
-`frameStore`:
-```typescript
-frameStore.getState().updateFrame(drag.frameId, () => finalFrame);
-```
-
-**Assert in DEV mode that the two representations stay in sync:**
-```typescript
-if (import.meta.env.DEV) {
-  const cmText = getProseText(proseStateRef.current);
-  if (cmText !== proseRef.current) {
-    console.error("[editorState] drift:", { cm: cmText, ref: proseRef.current });
-  }
-}
-```
-
-This smoke check is NOT the Phase 5 swap. Do not remove any existing refs.
-The DEV assertion is how we'll know the new state is ready to be primary.
-
-**Commit:** `feat: shadow editorState + frameStore in DemoV2 (mirror only, no behavior change)`
+| Criterion | How verified |
+|-----------|-------------|
+| `@codemirror/state` and `@codemirror/commands` installed | `package.json` `dependencies` |
+| `createEditorState` works headlessly (no DOM) | Task 1 tests pass via `npm test` |
+| Prose insert/delete match `proseCursor.ts` behavior | Equivalence tests in Task 2 |
+| Frame move/resize/add/delete work | Task 3 tests pass |
+| `setTool` changes tool without entering undo stack | Task 6 test for tool persistence |
+| Single undo stack: type text → move frame → undo frame → undo text | Interleaved test in Task 4 |
+| Emoji insert/backspace doesn't corrupt the doc | Task 5 emoji round-trip tests |
+| ZWJ emoji sequence treated as 1 grapheme | Task 5 ZWJ backspace test |
+| Combining mark (NFD ñ) treated as 1 grapheme | Task 5 combining mark test |
+| regions/proseParts survive prose undo | Task 6 persistence test |
+| Full test suite remains green | `npm test` — 0 failures |
 
 ---
 
-## Dependency notes
+## Architecture Notes
 
-### `@codemirror/state` headless usage
+### Why `Transaction.addToHistory.of(true)` on frame effects
 
-CM's `EditorState` is a frozen object. `state.update({...})` returns a
-`Transaction`. `tr.state` is the new `EditorState`. No views, no DOM.
+CM's `history()` extension records transactions in two conditions:
+1. The transaction has `userEvent` annotation in the `"input"` or `"delete"` family
+2. The transaction is explicitly annotated with `Transaction.addToHistory.of(true)`
 
-The `history()` extension is registered at `createProseState` time. History
-state is stored inside the `EditorState` itself (as a CM state field), so
-passing state through a React ref works correctly.
+Frame operations (move, resize, add, delete) do not have a `userEvent` that CM
+recognizes as a history-worthy event by default. The explicit annotation ensures
+they appear in the undo stack. Without it, `undoDepth` would not increase after
+a frame move, and Cmd+Z would skip over frame mutations.
 
-### `zustand` vanilla store (no React)
+### Why `resizeFrameEffect` carries `charWidth`/`charHeight` in the payload
 
-`createStore` from `"zustand/vanilla"` — no React dependency.
-`store.getState()` returns current state. `store.setState(partial)` updates.
-`store.subscribe(fn)` for React integration (Phase 5 will use `useStore`).
+`resizeFrameEffect` includes `charWidth` and `charHeight` directly in the effect
+payload rather than reading them from a separate `cellSizeField`. This is simpler:
+the effect is self-contained, the `framesField` update handler reads them from
+`e.value`, and there is no dependency between StateFields that could introduce
+ordering issues. A separate `cellSizeField` would add complexity for no benefit —
+callers always know the cell dimensions at the call site.
 
-### `zundo` 2.3 with vanilla zustand
+### Why tool changes are NOT in the undo stack
 
-```typescript
-import { temporal } from "zundo";
-import { createStore } from "zustand/vanilla";
+`setTool` dispatches a transaction with only a `setToolEffect` and no
+`Transaction.addToHistory` annotation. CM history ignores transactions that
+neither touch the doc nor carry the annotation. This is intentional: activating
+the rect tool and then pressing Cmd+Z should undo your last edit, not switch
+you back to the select tool.
 
-const store = createStore(temporal(stateCreator, { partialize }));
-// Access undo/redo:
-const { undo, redo } = store.temporal.getState();
-```
+### Headless undo/redo via fake view
 
-zundo wraps the creator and adds `.temporal` property to the returned store.
-The `undo()` and `redo()` functions live on `store.temporal.getState()`, not
-on the main store state. The wrapper in `frameStore.ts` exposes them as
-top-level actions for convenience.
+CM's `undo`/`redo` commands accept a `CommandTarget` — an object with
+`{ state: EditorState, dispatch: (tr: Transaction) => void }`. No DOM is
+required. The fake view captures the dispatched transaction and returns the
+resulting state. This is the standard pattern used in CM's own headless test
+suite (`@codemirror/state/test/`).
+
+### `Intl.Segmenter` for grapheme clusters
+
+`Intl.Segmenter` is available in:
+- Node.js 16+
+- All modern browsers (Chrome 87+, Firefox 78+, Safari 14.1+)
+- Vitest's jsdom environment (which uses Node.js)
+
+It correctly handles:
+- ASCII (trivial)
+- BMP emoji (U+1F300–U+1FFFF): 2 UTF-16 code units, 1 grapheme
+- ZWJ sequences (multiple emoji joined by U+200D): many code units, 1 grapheme
+- Combining marks (NFD text): base + combining code point = 1 grapheme
+- Regional indicator pairs (flag emoji): 2 code points, 1 grapheme
 
 ---
 
-## File checklist
+## Files changed in Phase 3
 
-| File | Status after Phase 3–4 |
-|------|------------------------|
-| `src/editorState.ts` | NEW — CM prose wrapper, ~60 lines |
-| `src/editorState.test.ts` | NEW — ~120 lines, all headless |
-| `src/frameStore.ts` | NEW — zustand+zundo store, ~80 lines |
-| `src/frameStore.test.ts` | NEW — ~100 lines, all headless |
-| `src/DemoV2.tsx` | MODIFIED — shadow mirror only, +~30 lines |
-| `src/proseCursor.ts` | UNCHANGED — deleted in Phase 5 |
-| `package.json` | MODIFIED — 4 new dependencies |
+| File | Action |
+|------|--------|
+| `package.json` | Add `@codemirror/state` and `@codemirror/commands` to `dependencies` |
+| `package-lock.json` | Updated by npm |
+| `src/editorState.ts` | Create — 250 lines, all StateField/StateEffect/operations |
+| `src/editorState.test.ts` | Create — ~55 TDD tests covering all operations |
 
----
-
-## Success criteria for this phase
-
-1. `npm test -- editorState` — all tests pass, no DOM mock needed
-2. `npm test -- frameStore` — all tests pass, no DOM mock needed
-3. `npm test` — full suite passes, no regressions
-4. DemoV2 DEV console shows no drift errors when editing prose or dragging frames
-5. `src/editorState.ts` ≤ 60 lines
-6. `src/frameStore.ts` ≤ 80 lines
-7. No `any` in new code (use `@ts-expect-error` with comment if zundo types require it)
+No existing files are modified in Phase 3. `DemoV2.tsx`, `proseCursor.ts`, and
+all other source files are untouched — Phase 5 does the swap.

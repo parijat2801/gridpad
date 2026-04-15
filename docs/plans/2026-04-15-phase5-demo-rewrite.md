@@ -1,659 +1,1438 @@
-# Phase 5–7: DemoV2 Rewrite + Z-order + Cleanup
+# Phase 5–7 Detailed Plan: DemoV2 Rewrite + Z-order + Cleanup
 
-**Parent plan:** `2026-04-15-architecture-refactor.md`
+**Branch:** `feature/demo-rewrite` (Phase 5), `feature/z-order` (Phase 6–7)
+**Depends on:** Phase 3 (`editorState.ts` merged), Phase 4 (`canvasRenderer.ts` merged)
+**Goal:** Replace the 609-line, 20-ref, 13-mutation-site DemoV2 monolith with a
+~150-line shell driven by a single CM `EditorState`. Add z-order. Delete dead code.
 
-**Prerequisite:** Phase 3 has produced `src/editorState.ts` (CM-backed prose
-state) and Phase 4 has produced `src/frameStore.ts` (zustand frame store).
-Both modules are fully tested in isolation before this plan begins.
-
-**Branch:** `feature/demo-rewrite`
-
-**Target:** DemoV2.tsx < 150 lines. 1 ref (canvasRef). 0 business logic.
-
----
-
-## What we are replacing
-
-DemoV2.tsx currently has:
-- 18 refs (`framesRef`, `proseRef`, `preparedRef`, `metaRef`, `selectedRef`,
-  `dragRef`, `cwRef`, `chRef`, `sizeRef`, `activeToolRef`, `proseCursorRef`,
-  `blinkRef`, `textEditRef`, `lastClickRef`, `drawPreviewRef`,
-  `textPlacementRef`, `fileHandleRef`, `autosaveTimerRef`, `regionsRef`,
-  `prosePartsRef`)
-- 13 fire-and-forget mutation sites (direct `.current =` writes scattered
-  across every handler)
-- A 90-line `paint()` function inline in the component
-- A 100-line keyboard handler inline in the component
-- Mouse handlers that contain resize math, drag math, and hit-test logic
-- `findFrameById`, `replaceFrame`, `buildTextCells` utility functions defined
-  inside the component
-
-After Phase 3–4, the stores absorb most of that state. This plan extracts the
-remaining logic into two new modules (`editorDispatch.ts`,
-`canvasRenderer.ts`) and shrinks DemoV2.tsx to a thin event-wiring shell.
-
----
-
-## Phase 5 — Unified dispatch + DemoV2 rewrite
-
-### Step 5.1 — src/canvasRenderer.ts
-
-Extract `paint()` out of DemoV2 into a pure function that takes all state as
-parameters. This is the safest first move — it has no side effects and can be
-verified by the existing visual/snapshot tests.
-
-**File:** `src/canvasRenderer.ts`
-
-#### What it does
-
-```
-paintCanvas(ctx, state: RenderState): void
-```
-
-`RenderState` is a plain object assembled by DemoV2 before calling
-`paintCanvas`. It has no refs, no React state — only the values needed to
-paint a frame.
+**State model:** No zustand anywhere. `DemoV2` holds one
+`stateRef: React.MutableRefObject<EditorState>`. Every mutation is:
 
 ```typescript
+stateRef.current = stateRef.current.update({ changes, effects }).state;
+```
+
+Undo/redo: CM's built-in `@codemirror/commands` history. One stack for everything.
+Accessors: `getFrames(state)`, `getDoc(state)`, `getCursor(state)`, etc. from
+`editorState.ts`. Frame mutations: `StateEffect`s defined in `editorState.ts`.
+
+---
+
+## Phase 4: Canvas Renderer Extraction
+
+**Branch:** `feature/canvas-renderer`
+**Depends on:** Phase 3 (`editorState.ts` merged)
+**Goal:** Extract all paint logic out of `DemoV2.tsx` into a pure, headlessly-testable
+`canvasRenderer.ts`. Phase 5 agents depend on `buildRenderState` and `paintCanvas`
+existing here.
+
+### `RenderState` interface
+
+```typescript
+// src/canvasRenderer.ts
+
+import type { EditorState } from "@codemirror/state";
+import type { Frame } from "./frame";
+import type { ProsePart } from "./editorState";
+
+export interface Viewport {
+  w: number;
+  h: number;
+}
+
 export interface RenderState {
-  // Prose
-  prepared: PreparedTextWithSegments | null;
-  reflowMeta: ReflowMetadata;
-  // Frames
-  frames: Frame[];
-  selectedId: string | null;
-  // Cursor / blink
-  proseCursor: CursorPos | null;
-  blinkOn: boolean;
-  textEdit: { frameId: string; col: number } | null;
-  // Drawing tool preview
-  drawPreview: { startX: number; startY: number; curX: number; curY: number } | null;
-  textPlacement: { x: number; y: number; chars: string } | null;
-  activeTool: ToolName;
-  // Viewport
-  canvasW: number;
-  canvasH: number;
+  // Canvas geometry
+  viewport: Viewport;
+  dpr: number;
   scrollTop: number;
+
+  // Prose
+  proseText: string;
+  proseParts: ProsePart[];
+
+  // Frames (sorted by ascending z — back to front)
+  framesInZOrder: Frame[];
+
+  // Selection
+  selectedId: string | null;
+
+  // Cell dimensions (needed by paint to convert grid coords → pixels)
   charWidth: number;
   charHeight: number;
+
+  // Cursor (null if no prose cursor active)
+  cursor: { row: number; col: number } | null;
 }
 ```
 
-All sub-functions that `paint()` currently uses inline become private helpers
-in this file: `findFrameById`, `paintProseCursor`, `paintTextFrameCursor`,
-`paintDrawPreview`, `paintTextPlacement`.
+### Task 4.1 — Extract `RenderState` interface and `buildRenderState`
 
-#### TDD steps
+**File:** `src/canvasRenderer.ts` (new)
 
-1. Write `src/canvasRenderer.test.ts` first.
+**Failing test** (`src/canvasRenderer.test.ts` — new):
 
-   Test cases (all headless — mock `CanvasRenderingContext2D` via the shared
-   mock in `src/test-utils.ts` created in Phase 7; for now, copy the existing
-   mock from `harness.test.ts`):
+```typescript
+import { describe, it, expect } from "vitest";
+import { buildRenderState } from "./canvasRenderer";
+import { createEditorState } from "./editorState";
 
-   - `paintCanvas with no state renders only background fill`
-     Assert: `fillRect` called once with BG color covering full canvas.
+it("buildRenderState extracts prose text", () => {
+  const state = createEditorState({ prose: "hello", frames: [], regions: [], proseParts: [] });
+  const rs = buildRenderState(state, 0, { w: 800, h: 600 }, 1);
+  expect(rs.proseText).toBe("hello");
+});
 
-   - `paintCanvas with a rect frame calls renderFrame`
-     Pass a single Frame, assert `fillText` is called (cells have characters).
+it("buildRenderState exposes charWidth and charHeight", () => {
+  const state = createEditorState({ prose: "", frames: [], regions: [], proseParts: [] });
+  const rs = buildRenderState(state, 0, { w: 800, h: 600 }, 1);
+  expect(rs.charWidth).toBeGreaterThan(0);
+  expect(rs.charHeight).toBeGreaterThan(0);
+});
 
-   - `paintCanvas with selectedId renders selection handles`
-     Assert `strokeRect` is called once (selection outline).
+it("buildRenderState sorts frames by ascending z", () => {
+  const frameA = { ...makeTestFrame(), z: 5, id: "a" };
+  const frameB = { ...makeTestFrame(), z: 1, id: "b" };
+  const state = createEditorState({ prose: "", frames: [frameA, frameB], regions: [], proseParts: [] });
+  const rs = buildRenderState(state, 0, { w: 800, h: 600 }, 1);
+  expect(rs.framesInZOrder[0].id).toBe("b");
+  expect(rs.framesInZOrder[1].id).toBe("a");
+});
+```
 
-   - `paintCanvas with proseCursor and blinkOn=true renders cursor rect`
-     Assert `fillRect` is called for cursor (narrow rect, white).
+**Implementation:**
 
-   - `paintCanvas with blinkOn=false renders no cursor rect`
-     Assert no narrow white `fillRect` call.
+```typescript
+export function buildRenderState(
+  state: EditorState,
+  scrollTop: number,
+  viewport: Viewport,
+  dpr: number,
+): RenderState {
+  const frames = getFrames(state);
+  return {
+    viewport,
+    dpr,
+    scrollTop,
+    proseText: getDoc(state).toString(),
+    proseParts: getProseParts(state),
+    framesInZOrder: [...frames].sort((a, b) => a.z - b.z),
+    selectedId: getSelectedId(state),
+    charWidth: DEFAULT_CHAR_WIDTH,   // read from a module-level constant or arg
+    charHeight: DEFAULT_CHAR_HEIGHT,
+    cursor: getCursor(state),
+  };
+}
+```
 
-   - `paintCanvas with drawPreview tool=rect renders dashed strokeRect`
-     Assert `strokeRect` called with correct coordinates and `setLineDash`
-     called with `[4, 4]`.
+Note: `charWidth`/`charHeight` are not stored in CM state — they come from the
+canvas measurement at init time. Pass them as additional parameters to
+`buildRenderState` (or read from module-level defaults) so `paintCanvas` never
+needs to access refs directly.
 
-   - `paintCanvas with drawPreview tool=line renders dashed line path`
-     Assert `beginPath` + `moveTo` + `lineTo` + `stroke` called.
+**Revised signature:**
+```typescript
+export function buildRenderState(
+  state: EditorState,
+  scrollTop: number,
+  viewport: Viewport,
+  dpr: number,
+  charWidth: number,
+  charHeight: number,
+): RenderState
+```
 
-   - `paintCanvas with textPlacement renders dashed border at snapped position`
-     Assert `strokeRect` called at `tp.x, tp.y`.
+In DemoV2:
+```typescript
+const rs = buildRenderState(stateRef.current, scrollTop, sizeRef.current, dpr, cwRef.current, chRef.current);
+```
 
-2. Implement `src/canvasRenderer.ts` to pass each test in sequence.
-
-3. Wire up DemoV2 to use `paintCanvas` (keeping all refs for now — pure
-   extraction, no behavior change). Run `npm test` — all 376 tests pass.
-
-**Size limit:** canvasRenderer.ts ≤ 120 lines.
+**Commit:** `feat: scaffold canvasRenderer.ts with RenderState interface and buildRenderState`
 
 ---
 
-### Step 5.2 — src/editorDispatch.ts
+### Task 4.2 — Extract `paintCanvas`
 
-Single entry point for all state mutations. Routes to CM state
-(`editorState.ts`) or zustand (`frameStore.ts`) depending on action type.
-Owns the `findFrameById` / `replaceFrame` logic that currently lives in
-DemoV2.
+**File:** `src/canvasRenderer.ts`
 
-**File:** `src/editorDispatch.ts`
-
-#### Action union type
+Move all draw logic currently in `DemoV2.tsx`'s `paint()` into:
 
 ```typescript
-export type EditorAction =
-  // Prose editing
-  | { type: "insertChar"; char: string }
-  | { type: "deleteChar" }
-  | { type: "moveProseCursor"; row: number; col: number }
-  | { type: "moveProseCursorRelative"; direction: "up" | "down" | "left" | "right" }
-  | { type: "clearProseCursor" }
-  // Frame selection + drag
-  | { type: "selectFrame"; id: string }
-  | { type: "clearSelection" }
-  | { type: "beginDrag"; frameId: string; startX: number; startY: number; resizeHandle?: ResizeHandle }
-  | { type: "continueDrag"; px: number; py: number }
-  | { type: "commitDrag" }
-  // Drawing tools
-  | { type: "beginDrawPreview"; startX: number; startY: number }
-  | { type: "updateDrawPreview"; curX: number; curY: number }
-  | { type: "commitDraw" }
-  | { type: "beginTextPlacement"; x: number; y: number }
-  | { type: "updateTextPlacement"; char: string }
-  | { type: "commitTextPlacement" }
-  | { type: "cancelTextPlacement" }
-  // Frame editing
-  | { type: "beginTextEdit"; frameId: string; col: number }
-  | { type: "insertCharInFrame"; char: string }
-  | { type: "deleteCharInFrame" }
-  | { type: "moveTextEditCursor"; direction: "left" | "right" }
-  | { type: "commitTextEdit" }
-  | { type: "deleteSelectedFrame" }
-  // Tool selection
-  | { type: "setTool"; tool: ToolName }
-  // Undo / redo
-  | { type: "undo" }
-  | { type: "redo" }
-  // Document lifecycle
-  | { type: "loadDocument"; text: string }
-  | { type: "setViewport"; w: number; h: number }
-  | { type: "setScroll"; scrollTop: number }
+export function paintCanvas(
+  ctx: CanvasRenderingContext2D,
+  rs: RenderState,
+): void {
+  // 1. Clear
+  // 2. Apply DPR transform
+  // 3. Paint prose text (using rs.proseText, rs.charWidth, rs.charHeight, rs.cursor)
+  // 4. Paint frames in z-order (rs.framesInZOrder)
+  // 5. Paint selection outline on top (rs.selectedId)
+}
 ```
 
-#### dispatch signature
+`paintCanvas` is a pure function: same inputs → same canvas output. No refs, no
+closures over DemoV2 state.
 
-```typescript
-export function dispatch(action: EditorAction): void
-```
-
-`dispatch` reads from stores via zustand's `getState()` and CM's current
-state, applies the action, and writes back to stores. It does not return
-anything — React components re-render because they are subscribed to stores
-(zustand) or to a React state atom that mirrors CM state.
-
-#### Drag state: local to editorDispatch
-
-The current drag state (`DragState` in DemoV2) moves into `editorDispatch.ts`
-as module-level mutable state (not exported). It is only meaningful during an
-active pointer interaction and does not need to be in React state or the
-zustand store.
-
-```typescript
-// Private to this module
-let _dragState: DragState | null = null;
-let _drawPreview: DrawPreview | null = null;
-let _textPlacement: TextPlacement | null = null;
-```
-
-`canvasRenderer.ts` needs to read these to paint previews. Expose them via
-read-only getters:
-
-```typescript
-export function getDragPreview(): DrawPreview | null { return _drawPreview; }
-export function getTextPlacement(): TextPlacement | null { return _textPlacement; }
-```
-
-#### TDD steps
-
-Write `src/editorDispatch.test.ts`. All tests are headless (no DOM, no React).
-
-Test group A — prose editing:
-
-- `insertChar appends to prose state and advances CM cursor`
-  Setup: `dispatch({ type: "loadDocument", text: "hello" })`.
-  Action: `dispatch({ type: "moveProseCursor", row: 0, col: 5 })` then
-  `dispatch({ type: "insertChar", char: " " })`.
-  Assert: `getProseState().doc.toString()` === `"hello "`.
-
-- `deleteChar removes character before cursor`
-  Setup: load `"hello"`, place cursor at col 5.
-  Action: `dispatch({ type: "deleteChar" })`.
-  Assert: prose === `"hell"`, cursor col === 4.
-
-- `moveProseCursorRelative ArrowLeft wraps to end of previous line`
-  Setup: load `"abc\ndef"`, cursor at row 1 col 0.
-  Action: `dispatch({ type: "moveProseCursorRelative", direction: "left" })`.
-  Assert: cursor row === 0, col === 3.
-
-Test group B — frame drag:
-
-- `continueDrag moves frame by delta`
-  Setup: `frameStore` has frame at `x:100, y:100`, select it, begin drag at
-  `startX:100, startY:100`.
-  Action: `dispatch({ type: "continueDrag", px: 120, py: 130 })`.
-  Assert: `frameStore.getState().frames[0].x === 120`,
-  `frameStore.getState().frames[0].y === 130`.
-
-- `continueDrag with resizeHandle=br adjusts width and height`
-  Setup: frame 100x50, begin drag from br corner.
-  Action: move 20px right, 10px down.
-  Assert: frame w === 120, h === 60.
-
-- `commitDrag clears drag state`
-  After `commitDrag`, `getDragPreview()` returns null.
-
-Test group C — drawing tools:
-
-- `commitDraw with tool=rect creates a new rect frame in store`
-  Setup: `setTool("rect")`, `beginDrawPreview(10, 10)`, `updateDrawPreview(50, 40)`.
-  Action: `commitDraw`.
-  Assert: `frameStore.getState().frames` has length 1; frame has
-  `content.type === "rect"`.
-
-- `commitDraw with tool=line creates a line frame`
-  Same pattern, assert `content.type === "line"`.
-
-- `commitDraw rect smaller than one cell does not create frame`
-  `updateDrawPreview(11, 11)` (only 1px delta). Assert frames still empty.
-
-Test group D — text placement:
-
-- `updateTextPlacement appends chars`
-- `Backspace in updateTextPlacement removes last codepoint`
-- `commitTextPlacement creates a text frame`
-
-Test group E — frame text editing:
-
-- `insertCharInFrame inserts char at col and advances col`
-- `deleteCharInFrame removes char before col`
-- `commitTextEdit clears textEdit state`
-
-Test group F — undo / redo:
-
-- `undo after insertChar restores original prose`
-  (Relies on CM history extension from Phase 3.)
-- `undo after moveFrame restores original position`
-  (Relies on zundo middleware from Phase 4.)
-- `redo after undo reapplies action`
-
-Implement dispatch action by action in `src/editorDispatch.ts`, running tests
-after each group.
-
-**Size limit:** editorDispatch.ts ≤ 200 lines. If it exceeds that, split
-drag/resize math into `src/dragMath.ts` (pure functions, no store access).
+**Commit:** `feat: extract paintCanvas into canvasRenderer.ts — pure paint function`
 
 ---
 
-### Step 5.3 — Rewrite DemoV2.tsx
+### Task 4.3 — Tests with mock canvas context
 
-DemoV2 becomes a thin shell. All business logic is gone. The component:
+Use the shared `makeMockCtx()` from `src/test-utils.ts` (created in Phase 7 Task 7.2,
+but stub it here for Phase 4 tests — Task 7.2 will consolidate later).
 
-1. Calls `measureCellSize()` once on mount (via `useEffect`), then calls
-   `dispatch({ type: "setViewport", w, h })`.
-2. Subscribes to zustand `frameStore` for `frames`, `selectedId`, `activeTool`.
-3. Holds a single `proseState` atom in React state that mirrors CM state
-   (updated by subscribing to a CM state update callback or by mirroring CM
-   state into `useState` on every dispatch).
-4. Calls `paintCanvas(ctx, buildRenderState())` in a `useEffect` that runs
-   when any subscribed state changes.
-5. Translates raw DOM events → `EditorAction` and calls `dispatch`.
+```typescript
+it("paintCanvas calls fillRect for each frame", () => {
+  const ctx = makeMockCtx();
+  const frame = { ...makeTestFrame(), x: 0, y: 0, w: 90, h: 54, z: 0 };
+  const rs: RenderState = {
+    viewport: { w: 800, h: 600 },
+    dpr: 1,
+    scrollTop: 0,
+    proseText: "",
+    proseParts: [],
+    framesInZOrder: [frame],
+    selectedId: null,
+    charWidth: 9,
+    charHeight: 18,
+    cursor: null,
+  };
+  paintCanvas(ctx as unknown as CanvasRenderingContext2D, rs);
+  const fillCalls = ctx.__calls.filter(c => c.method === "fillRect");
+  expect(fillCalls.length).toBeGreaterThan(0);
+});
+```
 
-**Interaction migration order** — migrate one interaction at a time. After each
-step, visually verify in the browser and run `npm test`.
+**Verify:** `npm test src/canvasRenderer.test.ts` — all pass.
 
-#### 5.3.1 — Prose edit path first
+**Commit:** `test: canvasRenderer mock-ctx tests for buildRenderState and paintCanvas`
 
-- Replace `proseRef`, `preparedRef`, `metaRef`, `proseCursorRef` with reads
-  from CM state / zustand.
-- Replace prose keyboard handler with dispatch calls.
-- Test: type a character in prose area. It appears. Backspace removes it.
+---
 
-#### 5.3.2 — Frame drag
+### Phase 4 acceptance criteria
 
-- Replace `framesRef`, `selectedRef`, `dragRef` with reads from `frameStore`.
-- Replace `onMouseDown` / `onMouseMove` / `onMouseUp` with dispatch calls.
-- Test: click a frame, drag it. It moves.
+- [ ] `src/canvasRenderer.ts` exists with `RenderState`, `buildRenderState`, `paintCanvas`.
+- [ ] `src/canvasRenderer.test.ts` exists with at least 3 passing tests.
+- [ ] `DemoV2.tsx` `paint()` delegates entirely to `buildRenderState` + `paintCanvas`.
+- [ ] `npm test` passes.
+- [ ] No paint logic remains in `DemoV2.tsx` (only the `paint()` wrapper function).
 
-#### 5.3.3 — Draw tools (rect, line, text placement)
+---
 
-- Replace `drawPreviewRef`, `textPlacementRef`, `activeToolRef` with dispatch +
-  zustand reads.
-- Test: draw a rect. It appears. Draw a line. Switch tools with keyboard.
+## Phase 5: DemoV2 Rewrite
 
-#### 5.3.4 — Text frame editing
+### Overview of current pain points (from reading DemoV2.tsx)
 
-- Replace `textEditRef` with dispatch + zustand reads.
-- Test: double-click a text frame. Type. Backspace.
+| Problem | Lines | Fix |
+|---------|-------|-----|
+| 20 refs — framesRef, proseRef, preparedRef, metaRef, selectedRef, dragRef, cwRef, chRef, sizeRef, activeToolRef, proseCursorRef, blinkRef, textEditRef, lastClickRef, drawPreviewRef, textPlacementRef, fileHandleRef, autosaveTimerRef, regionsRef, prosePartsRef | 75–98 | All state moves into CM `EditorState` or stays as truly ephemeral UI refs (drag delta, blink timer) |
+| `loadDocument` writes to 7 refs directly | 119–137 | Returns a new `EditorState`, stored in one ref |
+| `paint()` reads from 10+ refs | 152–243 | Reads from `buildRenderState(stateRef.current, ...)` |
+| `saveToHandle` passes stale `prosePartsRef` | 101–111 | Rebuild prose from CM doc at save time |
+| `framesRef.current = replaceFrame(...)` at 5+ sites | 388, 392, 408, 411, 501, 514 | Single `stateRef.current = stateRef.current.update({effects: [...]}).state` |
+| `proseRef.current = ...` on every keystroke | 548, 554, 561 | CM transaction on doc |
 
-#### 5.3.5 — File open / save
+### Target architecture for DemoV2.tsx
 
-- Replace `fileHandleRef`, `autosaveTimerRef` with module-level state in a new
-  `src/fileOps.ts` (25 lines max — `openFile`, `saveFile`, `scheduleAutosave`).
-- Test: Cmd+O opens picker, Cmd+S saves.
+```
+DemoV2 (~150 lines)
+├── Refs (3 state-bearing): canvasRef, sizeRef, stateRef (EditorState)
+├── Ephemeral UI refs (not in CM): dragRef, blinkRef, lastClickRef,
+│   drawPreviewRef, textPlacementRef
+├── useEffect[]: measureCellSize → loadDocument → paint
+├── useEffect[]: resize listener → paint
+├── useEffect[]: blink interval → paint
+├── useEffect[]: keydown → dispatch CM transaction or effect
+├── onMouseDown: hit test → start drag or select or prose click
+├── onMouseMove: drag → dispatch moveFrame/resizeFrame effect
+├── onMouseUp: commit drag (final position already in CM state)
+├── paint(): buildRenderState(stateRef.current, ...) → paintCanvas(ctx, rs)
+└── JSX: toolbar + canvas + scroll spacer
+```
 
-After all 5.3.x steps complete, delete all remaining refs except `canvasRef`.
+---
 
-#### Target shape of DemoV2.tsx after rewrite
+### Task 5.1 — Prose display (read-only rendering from CM doc)
 
-```tsx
-export default function DemoV2() {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [ready, setReady] = useState(false);
-  const frames = useFrameStore(s => s.frames);
-  const selectedId = useFrameStore(s => s.selectedId);
-  const activeTool = useFrameStore(s => s.activeTool);
-  const [proseState, setProseState] = useProseStateAtom();  // thin wrapper around CM
+**Failing test first** (`src/canvasRenderer.test.ts` — should already exist from Phase 4):
 
-  // One effect: measure fonts → mark ready
-  useEffect(() => { ... }, []);
+```typescript
+it("renders prose text from CM EditorState", () => {
+  const state = createEditorState({ prose: "hello world", frames: [], regions: [], proseParts: [] });
+  const rs = buildRenderState(state, 0, { w: 800, h: 600 }, 1);
+  expect(rs.proseText).toBe("hello world");
+  expect(rs.frames).toHaveLength(0);
+});
+```
 
-  // One effect: paint whenever state changes
-  useEffect(() => {
-    const ctx = canvasRef.current?.getContext("2d");
-    if (!ctx || !ready) return;
-    paintCanvas(ctx, buildRenderState(...));
-  }, [ready, frames, selectedId, activeTool, proseState]);
+**Implementation steps:**
 
-  // One effect: blink timer
-  useEffect(() => { ... }, []);
+1. In `src/DemoV2.tsx`, replace `proseRef`, `preparedRef`, `metaRef`, `regionsRef`,
+   `prosePartsRef` with `stateRef: React.MutableRefObject<EditorState>`.
 
-  // One effect: resize listener
-  useEffect(() => { ... }, []);
+2. Rewrite `loadDocument(text: string)`:
+   ```typescript
+   function loadDocument(text: string) {
+     stateRef.current = createEditorStateFromText(text, cwRef.current, chRef.current);
+     // createEditorStateFromText internally runs scanToFrames + detectRegions +
+     // framesFromRegions and populates all StateFields.
+   }
+   ```
 
-  // Event handlers — one-liners that call dispatch
-  const onMouseDown = useCallback((e) => dispatch(mouseDownToAction(e, canvasRef)), []);
-  const onMouseMove = useCallback((e) => dispatch(mouseMoveToAction(e, canvasRef)), []);
-  const onMouseUp = useCallback(() => dispatch({ type: "commitDrag" }), []);
+3. Rewrite `paint()`:
+   ```typescript
+   function paint() {
+     const canvas = canvasRef.current;
+     if (!canvas) return;
+     const scrollTop = canvas.parentElement?.scrollTop ?? 0;
+     const dpr = window.devicePixelRatio || 1;
+     const rs = buildRenderState(stateRef.current, scrollTop, sizeRef.current, dpr);
+     const ctx = canvas.getContext("2d")!;
+     paintCanvas(ctx, rs);
+   }
+   ```
 
-  if (!ready) return <LoadingScreen />;
+4. `doLayout()` is absorbed into `buildRenderState` in `canvasRenderer.ts`.
+   Remove `doLayout` from DemoV2.
 
-  return (
-    <div ...>
-      <ToolBar />
-      <canvas ref={canvasRef} onMouseDown={onMouseDown} onMouseMove={onMouseMove} onMouseUp={onMouseUp} />
-      <ScrollSpacer />
-    </div>
+**Verify:** `npm test` passes. Open dev server — default document renders prose
+and frames correctly.
+
+**Commit:** `feat: DemoV2 reads prose and frames from CM EditorState (display only)`
+
+---
+
+### Task 5.2 — Prose editing (insert/delete/cursor via CM transactions)
+
+**Failing test** (`src/editorState.test.ts` — should exist from Phase 3):
+
+```typescript
+it("proseInsert advances cursor and updates doc", () => {
+  const s0 = createEditorStateFromText("hello", 9, 18);
+  const s1 = proseInsert(s0, { row: 0, col: 5 }, "!");
+  expect(getDoc(s1).toString()).toBe("hello!");
+  expect(getCursor(s1)).toEqual({ row: 0, col: 6 });
+});
+
+it("proseDelete removes char before cursor", () => {
+  const s0 = createEditorStateFromText("hello", 9, 18);
+  const s1 = proseDelete(s0, { row: 0, col: 5 });
+  expect(getDoc(s1).toString()).toBe("hell");
+  expect(getCursor(s1)).toEqual({ row: 0, col: 4 });
+});
+```
+
+**Implementation steps:**
+
+1. In the `keydown` handler, replace the prose cursor branch:
+
+   Before:
+   ```typescript
+   const r = insertChar(proseRef.current, cursor, e.key);
+   proseRef.current = r.text;
+   proseCursorRef.current = r.cursor;
+   preparedRef.current = prepareWithSegments(proseRef.current, FONT, { whiteSpace: "pre-wrap" });
+   ```
+
+   After:
+   ```typescript
+   stateRef.current = proseInsert(stateRef.current, getCursor(stateRef.current), e.key);
+   ```
+
+2. Backspace: `stateRef.current = proseDelete(stateRef.current, getCursor(stateRef.current))`.
+
+3. Arrow keys: call `proseMoveLeft`, `proseMoveRight`, `proseMoveUp`, `proseMoveDown`
+   from `editorState.ts`.
+
+4. `proseCursorFromClick(px, py)` — now returns `{ row, col }` and dispatches:
+   ```typescript
+   stateRef.current = proseSetCursor(stateRef.current, result);
+   ```
+
+5. Remove `proseCursorRef` — cursor is `getCursor(stateRef.current)`.
+6. Remove `proseRef` — prose text is `getDoc(stateRef.current).toString()`.
+7. Remove `preparedRef` — `buildRenderState` calls `prepareWithSegments` internally.
+
+**Verify:** Type into prose. Cursor blinks. Backspace removes chars. Arrow keys move.
+Cmd+Z reverts text edits.
+
+**Commit:** `feat: prose editing via CM transactions, remove proseCursorRef/proseRef`
+
+---
+
+### Task 5.3 — Frame display + drag via CM StateEffects
+
+**Failing test** (`src/editorState.test.ts`):
+
+```typescript
+it("moveFrameEffect updates frame position", () => {
+  const frame = createRectFrame({ gridW: 5, gridH: 3, style: LIGHT_STYLE, charWidth: 9, charHeight: 18 });
+  const s0 = createEditorState({ prose: "", frames: [frame], regions: [], proseParts: [] });
+  const s1 = s0.update({
+    effects: [moveFrameEffect.of({ id: frame.id, dx: 10, dy: 20 })]
+  }).state;
+  expect(getFrames(s1)[0].x).toBe(frame.x + 10);
+  expect(getFrames(s1)[0].y).toBe(frame.y + 20);
+});
+```
+
+**Implementation steps:**
+
+1. Replace `framesRef` reads with `getFrames(stateRef.current)`.
+
+2. Add `selectedIdField: StateField<string | null>` in `editorState.ts`:
+   ```typescript
+   export const selectFrameEffect = StateEffect.define<string | null>();
+   const selectedIdField = StateField.define<string | null>({
+     create: () => null,
+     update(val, tr) {
+       for (const e of tr.effects) {
+         if (e.is(selectFrameEffect)) return e.value;
+       }
+       return val;
+     },
+   });
+   export function getSelectedId(state: EditorState): string | null {
+     return state.field(selectedIdField);
+   }
+   ```
+
+3. In `onMouseDown`: when a frame is hit, dispatch `selectFrameEffect.of(hit.id)`.
+   When clicking empty space, dispatch `selectFrameEffect.of(null)`.
+
+4. `dragRef` stays as an ephemeral ref — holds in-flight drag delta, not frame
+   position. Shape:
+   ```typescript
+   interface DragState {
+     frameId: string;
+     startX: number; startY: number;
+     startFrameX: number; startFrameY: number;
+     startFrameW: number; startFrameH: number;
+     hasMoved: boolean;
+     resizeHandle?: ResizeHandle;
+   }
+   ```
+
+5. In `onMouseMove` (drag path):
+   - Compute `dx, dy` from drag start.
+   - Dispatch `moveFrameEffect` WITHOUT adding to history (intermediate frames):
+     ```typescript
+     stateRef.current = stateRef.current.update({
+       effects: [moveFrameEffect.of({ id: drag.frameId, dx, dy })],
+       annotations: [Transaction.addToHistory.of(false)],
+     }).state;
+     ```
+
+6. In `onMouseUp`:
+   - Dispatch final position WITH history (completed drag = one undo step):
+     ```typescript
+     stateRef.current = stateRef.current.update({
+       effects: [moveFrameEffect.of({ id: drag.frameId, dx: finalDx, dy: finalDy })],
+       // addToHistory defaults to true
+     }).state;
+     ```
+   - Set `dragRef.current = null`.
+
+7. Remove `findFrameById` — replaced by `getFrames(state).find(f => f.id === id)`.
+   If the frame model from Phase 2 remains hierarchical (container + children),
+   write a flat-finder helper in `editorState.ts` that recurses if needed.
+
+8. Remove `replaceFrame` — mutation is via CM effects.
+
+**Verify:** Frames render. Click selects (blue outline). Drag moves frame. Cmd+Z
+reverts position. Frame position survives prose edits in same undo stack.
+
+**Commit:** `feat: frame drag and selection via CM StateEffects, remove framesRef`
+
+---
+
+### Task 5.4 — Frame resize via CM StateEffects
+
+**Failing test:**
+
+```typescript
+it("resizeFrameEffect updates frame dimensions", () => {
+  const frame = createRectFrame({ gridW: 5, gridH: 3, style: LIGHT_STYLE, charWidth: 9, charHeight: 18 });
+  const s0 = createEditorState({ prose: "", frames: [frame], regions: [], proseParts: [] });
+  const s1 = s0.update({
+    effects: [resizeFrameEffect.of({ id: frame.id, w: 90, h: 54, charWidth: 9, charHeight: 18 })]
+  }).state;
+  expect(getFrames(s1)[0].w).toBe(90);
+  expect(getFrames(s1)[0].h).toBe(54);
+});
+```
+
+**Implementation** (`src/editorState.ts`):
+
+`resizeFrameEffect` is already defined in Phase 3 with `charWidth` and `charHeight`
+in the payload — no new definition needed here.
+
+In `framesField.update`, handle `resizeFrameEffect` by calling
+`resizeFrame(frame, { w, h }, charWidth, charHeight)` (from `frame.ts`).
+
+In `onMouseMove` (resize handle path), dispatch both effects in one transaction:
+
+```typescript
+stateRef.current = stateRef.current.update({
+  effects: [
+    resizeFrameEffect.of({ id, w: newW, h: newH, charWidth: cwRef.current, charHeight: chRef.current }),
+    moveFrameEffect.of({ id, dx: newDx, dy: newDy }),
+  ],
+  annotations: [Transaction.addToHistory.of(false)],
+}).state;
+```
+
+`computeHandleRects` and `hitTestHandle` stay as pure functions. Extract to
+`src/resizeHandles.ts` if DemoV2 still exceeds 150 lines after all tasks.
+
+**Verify:** Resize handle drag changes frame size. Rect frames rebuild glyph cells.
+Cmd+Z restores original size.
+
+**Commit:** `feat: frame resize via CM resizeFrameEffect`
+
+---
+
+### Task 5.5 — Drawing tools (rect/line/text) via CM addFrame effect
+
+**Failing test:**
+
+```typescript
+it("addFrameEffect appends a frame", () => {
+  const s0 = createEditorState({ prose: "", frames: [], regions: [], proseParts: [] });
+  const frame = createRectFrame({ gridW: 5, gridH: 3, style: LIGHT_STYLE, charWidth: 9, charHeight: 18 });
+  const s1 = s0.update({ effects: [addFrameEffect.of(frame)] }).state;
+  expect(getFrames(s1)).toHaveLength(1);
+  expect(getFrames(s1)[0].id).toBe(frame.id);
+});
+```
+
+**Implementation** (`src/editorState.ts`):
+
+```typescript
+export const addFrameEffect = StateEffect.define<Frame>();
+```
+
+In `framesField.update`:
+```typescript
+if (e.is(addFrameEffect)) {
+  frames = [...frames, e.value];
+}
+```
+
+In `onMouseUp` (drawing tool path):
+
+Before:
+```typescript
+framesRef.current = [...framesRef.current, { ...f, x: x1, y: y1 }];
+```
+
+After:
+```typescript
+stateRef.current = stateRef.current.update({
+  effects: [addFrameEffect.of({ ...f, x: x1, y: y1 })]
+}).state;
+```
+
+**Tool state in CM:**
+
+Add `toolField: StateField<ToolName>` in `editorState.ts`:
+```typescript
+export const setToolEffect = StateEffect.define<ToolName>();
+const toolField = StateField.define<ToolName>({
+  create: () => "select",
+  update(val, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setToolEffect)) return e.value;
+    }
+    return val;
+  },
+});
+export function getTool(state: EditorState): ToolName {
+  return state.field(toolField);
+}
+```
+
+`setTool(t)` in DemoV2 becomes:
+```typescript
+function setTool(t: ToolName) {
+  stateRef.current = stateRef.current.update({
+    effects: [setToolEffect.of(t)]
+  }).state;
+  drawPreviewRef.current = null;
+  textPlacementRef.current = null;
+  forceUpdate(n => n + 1);  // toolbar re-render
+}
+```
+
+Remove `activeToolRef` and `useState<ToolName>` pair. Use `getTool(stateRef.current)`
+in the toolbar render. Trigger React re-renders for toolbar via the tick counter
+described in the risks section.
+
+`drawPreviewRef` and `textPlacementRef` remain as ephemeral refs — they are purely
+visual feedback, not meaningful to persist in undo history.
+
+**Verify:** Draw rect with R-drag. Draw line with L-drag. Type T then click to
+place text. Cmd+Z removes newly drawn frame.
+
+**Commit:** `feat: drawing tools dispatch addFrameEffect, tool state in CM toolField`
+
+---
+
+### Task 5.6 — Text frame editing via CM effects
+
+**Failing test:**
+
+```typescript
+it("editTextFrameEffect updates text content and rebuilds cells", () => {
+  const frame = createTextFrame({ text: "hello", row: 0, col: 0, charWidth: 9, charHeight: 18 });
+  const s0 = createEditorState({ prose: "", frames: [frame], regions: [], proseParts: [] });
+  const s1 = s0.update({
+    effects: [editTextFrameEffect.of({ id: frame.id, text: "hello!", charWidth: 9 })]
+  }).state;
+  const f = getFrames(s1)[0];
+  expect(f.content?.text).toBe("hello!");
+  expect(f.content?.cells.get("0,5")).toBe("!");
+});
+```
+
+**Implementation** (`src/editorState.ts`):
+
+```typescript
+export const editTextFrameEffect = StateEffect.define<{ id: string; text: string }>();
+export const setTextEditEffect = StateEffect.define<{ frameId: string; col: number } | null>();
+
+const textEditField = StateField.define<{ frameId: string; col: number } | null>({
+  create: () => null,
+  update(val, tr) {
+    for (const e of tr.effects) {
+      if (e.is(setTextEditEffect)) return e.value;
+    }
+    return val;
+  },
+});
+export function getTextEdit(state: EditorState) {
+  return state.field(textEditField);
+}
+```
+
+In `framesField.update`, handle `editTextFrameEffect`:
+```typescript
+if (e.is(editTextFrameEffect)) {
+  frames = frames.map(f => {
+    if (f.id !== e.value.id) return f;
+    const cps = [...e.value.text];
+    const cells = new Map<string, string>();
+    cps.forEach((ch, i) => cells.set(`0,${i}`, ch));
+    // charWidth is passed in the effect payload — no cellSizeField needed
+    const cw = e.value.charWidth;
+    return {
+      ...f,
+      w: Math.max(cps.length, 1) * cw,
+      content: { ...f.content!, text: e.value.text, cells },
+    };
+  });
+}
+```
+
+Note: `charWidth` is carried in the `editTextFrameEffect` payload
+(`{ id: string; text: string; charWidth: number }`). No `cellSizeField` is needed.
+
+In DemoV2 `keydown` text-edit branch:
+```typescript
+const te = getTextEdit(stateRef.current);
+if (te) {
+  const frames = getFrames(stateRef.current);
+  const frame = frames.find(f => f.id === te.frameId);
+  const oldText = frame?.content?.text ?? "";
+  const cps = [...oldText];
+  // insert/delete logic identical to current code
+  const newText = /* ... */;
+  const newCol = /* ... */;
+  stateRef.current = stateRef.current.update({
+    effects: [
+      editTextFrameEffect.of({ id: te.frameId, text: newText, charWidth: cwRef.current }),
+      setTextEditEffect.of({ frameId: te.frameId, col: newCol }),
+    ]
+  }).state;
+}
+```
+
+Remove `textEditRef` — cursor col is `getTextEdit(state)?.col`.
+Remove `buildTextCells` from DemoV2 — logic moves into `framesField.update`.
+
+**Verify:** Double-click a text frame. Type chars. Backspace removes. Escape exits.
+Cmd+Z reverts text changes.
+
+**Commit:** `feat: text frame editing via CM effects, remove textEditRef`
+
+---
+
+### Task 5.7 — File I/O (open/save with rebuilt prose)
+
+**Key fix for P0 bug R6 (prose edits lost on save):**
+
+`saveToHandle` currently passes `prosePartsRef.current` which is set once at load
+and never updated when the user types. In the new architecture, prose parts are
+derived at save time from the CM doc + region boundaries stored in `regionsField`.
+
+**Implementation** (`src/editorState.ts`):
+
+```typescript
+/**
+ * Rebuild prose parts from the current CM doc and region layout.
+ * Regions are stored as-scanned; prose text is the living CM doc.
+ * The CM doc contains ONLY prose text — wireframe lines are not stored in the doc.
+ * Walk regions: for each prose region, advance lineOffset and extract from doc.
+ * Skip wireframe regions entirely when counting lines in the CM doc.
+ */
+export function rebuildProseParts(
+  state: EditorState
+): { startRow: number; text: string }[] {
+  const regions = getRegions(state);
+  const doc = getDoc(state);
+  const lines = doc.toString().split("\n");
+  const parts: { startRow: number; text: string }[] = [];
+  let lineOffset = 0;
+
+  for (const region of regions) {
+    if (region.type === "prose") {
+      const regionLines = region.text.split("\n").length;
+      const slice = lines.slice(lineOffset, lineOffset + regionLines).join("\n");
+      parts.push({ startRow: region.startRow, text: slice });
+      lineOffset += regionLines;
+      // wireframe regions do NOT advance lineOffset — they have no lines in the CM doc
+    }
+  }
+  return parts;
+}
+```
+
+In DemoV2 `saveToHandle`:
+
+```typescript
+async function saveToHandle(h: FileSystemFileHandle) {
+  const state = stateRef.current;
+  const md = framesToMarkdown(
+    getFrames(state),
+    rebuildProseParts(state),   // rebuilt from CM doc, not stale ref
+    getRegions(state),
+    cwRef.current,
+    chRef.current,
+  );
+  const w = await (h as WritableHandle).createWritable();
+  await w.write(md);
+  await w.close();
+}
+```
+
+`scheduleAutosave` and file open handler — structure unchanged.
+
+**Verify:** Open a .md file. Edit prose. Save. Reopen — prose changes persisted.
+Move a wireframe. Save. Reopen — wireframe at new position.
+
+**Commit:** `fix: rebuild prose parts from CM doc at save time — fixes R6 stale data bug`
+
+---
+
+### Task 5.8 — Final DemoV2 line-count audit
+
+After Tasks 5.1–5.7, check:
+
+```bash
+wc -l src/DemoV2.tsx
+```
+
+Target: < 150 lines.
+
+Remaining refs in DemoV2:
+- State-bearing (3): `canvasRef`, `sizeRef`, `stateRef`
+- Ephemeral UI (5 — not CM): `dragRef`, `blinkRef`, `lastClickRef`,
+  `drawPreviewRef`, `textPlacementRef`
+
+If still over 150 lines, extract:
+- `computeHandleRects` + `hitTestHandle` → `src/resizeHandles.ts`
+- `DEFAULT_TEXT` → `src/fixtures/defaultText.ts`
+- Toolbar JSX → `src/Toolbar.tsx`
+
+**Commit:** `refactor: DemoV2 final trim to <150 lines`
+
+---
+
+### Phase 5 acceptance criteria
+
+- [ ] `npm test` passes (400+ tests).
+- [ ] `npx playwright test` passes.
+- [ ] `DemoV2.tsx` is < 150 lines.
+- [ ] `DemoV2.tsx` has exactly 3 state-bearing refs: `canvasRef`, `sizeRef`, `stateRef`.
+- [ ] Cmd+Z / Cmd+Y undo/redo works for prose edits, frame moves, frame draws.
+- [ ] Prose edits are saved correctly (R6 fix verified).
+- [ ] No `framesRef`, `proseRef`, `preparedRef`, `metaRef`, `regionsRef`,
+  `prosePartsRef`, `proseCursorRef`, `textEditRef`, or `activeToolRef` in DemoV2.tsx.
+
+---
+
+## Phase 6: Z-order + Overlap
+
+### Overview
+
+Currently frames have no z-order. Overlapping frames produce character soup because
+render order is array order and hit testing uses forward scan. This phase:
+
+1. Adds `z: number` to `Frame`.
+2. Adds `setZEffect` StateEffect.
+3. Sorts by z in renderer (lowest z first = back layer).
+4. Hit tests in reverse z-order (highest z first = topmost wins).
+5. Adds a solid background `fillRect` per frame so overlapping frames are readable.
+6. Adds `]` / `[` keyboard shortcuts for send-forward / send-backward.
+
+---
+
+### Task 6.1 — Add `z` field to Frame type
+
+**File:** `src/frame.ts`
+
+**Failing test** (`src/frame.test.ts`):
+
+```typescript
+it("createRectFrame has z = 0 by default", () => {
+  const f = createRectFrame({ gridW: 3, gridH: 2, style: LIGHT_STYLE, charWidth: 9, charHeight: 18 });
+  expect(f.z).toBe(0);
+});
+
+it("createTextFrame has z = 0 by default", () => {
+  const f = createTextFrame({ text: "hi", row: 0, col: 0, charWidth: 9, charHeight: 18 });
+  expect(f.z).toBe(0);
+});
+```
+
+**Implementation:**
+
+Add `z: number` to the `Frame` interface:
+
+```typescript
+export interface Frame {
+  id: string;
+  x: number;
+  y: number;
+  z: number;   // <-- new: render/hit-test order, 0 = back
+  w: number;
+  h: number;
+  children: Frame[];
+  content: FrameContent | null;
+  clip: boolean;
+}
+```
+
+Update all `Frame` constructors (`createFrame`, `createRectFrame`, `createTextFrame`,
+`createLineFrame`) to include `z: 0`.
+
+Update `framesFromRegions` to set `z: 0` on all created frames (both container and
+children).
+
+Verify `moveFrame` and `resizeFrame` preserve `z` in their spreads — both use
+`{ ...frame, ... }` so `z` is preserved automatically. No change needed.
+
+**Verify:** `npm test` — all existing tests pass with `z: 0` default.
+
+**Commit:** `feat: add z field to Frame type, default 0`
+
+---
+
+### Task 6.2 — `setZEffect` StateEffect in editorState.ts
+
+**Failing test** (`src/editorState.test.ts`):
+
+```typescript
+it("setZEffect updates frame z value", () => {
+  const frame = createRectFrame({ gridW: 5, gridH: 3, style: LIGHT_STYLE, charWidth: 9, charHeight: 18 });
+  const s0 = createEditorState({ prose: "", frames: [frame], regions: [], proseParts: [] });
+  const s1 = s0.update({
+    effects: [setZEffect.of({ id: frame.id, z: 3 })],
+    annotations: [Transaction.addToHistory.of(true)],
+  }).state;
+  expect(getFrames(s1)[0].z).toBe(3);
+});
+
+it("setZEffect is undoable", () => {
+  const frame = createRectFrame({ gridW: 5, gridH: 3, style: LIGHT_STYLE, charWidth: 9, charHeight: 18 });
+  const s0 = createEditorState({ prose: "", frames: [frame], regions: [], proseParts: [] });
+  const s1 = s0.update({
+    effects: [setZEffect.of({ id: frame.id, z: 5 })],
+    annotations: [Transaction.addToHistory.of(true)],
+  }).state;
+  const s2 = editorUndo(s1);
+  expect(getFrames(s2)[0].z).toBe(0);
+});
+```
+
+**Implementation** (`src/editorState.ts`):
+
+```typescript
+export const setZEffect = StateEffect.define<{ id: string; z: number }>();
+```
+
+In `framesField.update`:
+
+```typescript
+if (e.is(setZEffect)) {
+  frames = frames.map(f =>
+    f.id === e.value.id ? { ...f, z: e.value.z } : f
   );
 }
 ```
 
-`mouseDownToAction` and `mouseMoveToAction` are pure functions in
-`src/inputMapper.ts` that translate `MouseEvent` + canvas rect + scroll
-position into an `EditorAction`. They have no side effects and are fully
-testable without DOM.
-
-**Size limit:** DemoV2.tsx ≤ 150 lines.
-
-#### New helper files created in this step
-
-| File | Lines | Purpose |
-|------|-------|---------|
-| `src/canvasRenderer.ts` | ≤120 | Pure `paintCanvas()` |
-| `src/editorDispatch.ts` | ≤200 | Action dispatch, drag state |
-| `src/inputMapper.ts` | ≤60 | Raw events → EditorAction |
-| `src/fileOps.ts` | ≤30 | File open / save / autosave |
+**Commit:** `feat: setZEffect changes frame z in framesField, undoable`
 
 ---
 
-### Step 5.4 — editorDispatch.test.ts migration tests
+### Task 6.3 — Sort by z in canvasRenderer.ts
 
-After the rewrite is complete, add integration-style tests in
-`src/editorDispatch.test.ts` that simulate full user interactions end-to-end
-through dispatch:
-
-- `load document → click frame → drag → release → prose unchanged`
-- `load document → place prose cursor → type "hello" → undo → prose restored`
-- `load document → draw rect → delete selected frame → frames empty`
-
-These tests use no React, no DOM. They call `dispatch` directly and read store
-state to assert outcomes.
-
----
-
-## Phase 6 — Z-order + background fill
-
-**Branch:** can land on `feature/demo-rewrite` or its own `feature/z-order` branch.
-
-### Step 6.1 — Add z field to Frame
-
-**File:** `src/frame.ts`
-
-1. Add `z: number` to the `Frame` interface. Default: `0`.
-
-2. Update all `Frame` constructors (`createFrame`, `createRectFrame`,
-   `createTextFrame`, `createLineFrame`, `framesFromRegions`) to include
-   `z: 0`.
-
-3. Update `framesToMarkdown` and any serialization that outputs frame fields to
-   either emit `z` or silently omit when `z === 0` (maintain backward
-   compatibility — files without `z` field parse as `z: 0`).
-
-**TDD steps:**
-
-- Existing frame tests still pass (no behavior change — `z` defaults to 0).
-- New test: `createRectFrame returns frame with z === 0`.
-- New test: `framesFromRegions assigns z === 0 to all frames`.
-
-### Step 6.2 — Sort by z in renderer
-
-**File:** `src/canvasRenderer.ts`
-
-In `paintCanvas`, sort frames by `z` ascending before painting:
+**Failing test** (`src/canvasRenderer.test.ts`):
 
 ```typescript
-const sorted = [...frames].sort((a, b) => a.z - b.z);
-for (const frame of sorted) { ... }
+it("framesInZOrder sorts lowest z first", () => {
+  const frameA = { ...makeTestFrame(), z: 2, id: "a" };
+  const frameB = { ...makeTestFrame(), z: 0, id: "b" };
+  const s = createEditorState({ prose: "", frames: [frameA, frameB], regions: [], proseParts: [] });
+  const rs = buildRenderState(s, 0, { w: 800, h: 600 }, 1);
+  expect(rs.framesInZOrder[0].id).toBe("b");  // z=0 renders first (back)
+  expect(rs.framesInZOrder[1].id).toBe("a");  // z=2 renders last (front)
+});
 ```
 
-Hit test must use reverse-z sort (topmost first). Since hit testing lives in
-`frame.ts` (`hitTestFrames`), update it to iterate in descending z order:
+**Implementation** (`src/canvasRenderer.ts`):
+
+In `buildRenderState`:
+
+```typescript
+const frames = getFrames(state);
+const framesInZOrder = [...frames].sort((a, b) => a.z - b.z);
+return { ..., framesInZOrder };
+```
+
+In `paintCanvas`, iterate `rs.framesInZOrder` instead of `rs.frames` for frame
+rendering. Selection outline renders last (after all frames) regardless of z-order —
+it should always be on top.
+
+**Commit:** `feat: render frames in z-order, lowest z at back`
+
+---
+
+### Task 6.4 — Background fill per frame
+
+**Failing test** (`src/canvasRenderer.test.ts`):
+
+```typescript
+it("fills each frame background with BG color before drawing glyphs", () => {
+  const ctx = makeMockCtx();
+  const frame = { ...makeTestFrame(), z: 0, x: 10, y: 20, w: 100, h: 50 };
+  const s = createEditorState({ prose: "", frames: [frame], regions: [], proseParts: [] });
+  const rs = buildRenderState(s, 0, { w: 800, h: 600 }, 1);
+  paintCanvas(ctx as unknown as CanvasRenderingContext2D, rs);
+  // Find fillRect calls that match the frame dimensions
+  const frameBgCall = ctx.__calls.find(
+    c => c.method === "fillRect" &&
+    c.args[0] === frame.x && c.args[1] === frame.y
+  );
+  expect(frameBgCall).toBeDefined();
+});
+```
+
+**Implementation** (`src/frameRenderer.ts`):
+
+In `renderFrame`, add background fill before content:
+
+```typescript
+const BG_COLOR = "#1e1e2e";
+
+export function renderFrame(
+  ctx: CanvasRenderingContext2D,
+  frame: Frame,
+  parentX: number,
+  parentY: number,
+  charWidth: number,
+  charHeight: number,
+): void {
+  const x = parentX + frame.x;
+  const y = parentY + frame.y;
+
+  // Solid background — prevents character soup when frames overlap
+  ctx.fillStyle = BG_COLOR;
+  ctx.fillRect(x, y, frame.w, frame.h);
+
+  if (frame.clip) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, frame.w, frame.h);
+    ctx.clip();
+  }
+
+  if (frame.content) {
+    renderContent(ctx, frame.content.cells, x, y, charWidth, charHeight);
+  }
+
+  for (const child of frame.children) {
+    renderFrame(ctx, child, x, y, charWidth, charHeight);
+  }
+
+  if (frame.clip) {
+    ctx.restore();
+  }
+}
+```
+
+**Verify:** Drag one wireframe on top of another. Top frame's background covers
+bottom frame's glyphs in the overlap zone. No character soup.
+
+**Commit:** `feat: solid background fill per frame before glyph render`
+
+---
+
+### Task 6.5 — Hit test in reverse z-order
+
+**Failing test** (`src/frame.test.ts`):
+
+```typescript
+it("hitTestFrames picks highest-z frame on overlap", () => {
+  const base: Omit<Frame, "id" | "z"> = {
+    x: 0, y: 0, w: 100, h: 100,
+    children: [], content: null, clip: true,
+  };
+  const frameA = { ...base, id: "a", z: 0 };   // back
+  const frameB = { ...base, id: "b", z: 5 };   // front
+  const hit = hitTestFrames([frameA, frameB], 50, 50);
+  expect(hit?.id).toBe("b");  // highest z wins
+});
+
+it("hitTestFrames returns lower-z frame when higher-z does not overlap click", () => {
+  const frameA = { x: 0, y: 0, w: 100, h: 100, z: 0, id: "a", children: [], content: null, clip: true };
+  const frameB = { x: 200, y: 200, w: 100, h: 100, z: 5, id: "b", children: [], content: null, clip: true };
+  const hit = hitTestFrames([frameA, frameB], 50, 50);
+  expect(hit?.id).toBe("a");
+});
+```
+
+**Implementation** (`src/frame.ts`):
 
 ```typescript
 export function hitTestFrames(frames: Frame[], px: number, py: number): Frame | null {
-  const sorted = [...frames].sort((a, b) => b.z - a.z); // highest z first
-  for (const frame of sorted) { ... }
+  // Descending z-order: highest z tested first (topmost frame wins)
+  const sorted = [...frames].sort((a, b) => b.z - a.z);
+  for (const frame of sorted) {
+    const hit = hitTestOne(frame, px, py);
+    if (hit) return hit;
+  }
+  return null;
 }
 ```
 
-**TDD steps:**
-
-- `canvasRenderer: frames painted in ascending z order`
-  Setup: two frames with z=1 and z=0 overlapping. Assert the z=1 frame's
-  `renderFrame` call happens after z=0.
-  Implementation: spy on `renderFrame` call order via call-count check or by
-  verifying `fillText` is called with z=1 frame's character after z=0.
-
-- `hitTestFrames: returns topmost (highest z) frame when two frames overlap`
-  Setup: frame A at `x:0,y:0,w:100,h:100,z:0`, frame B at
-  `x:10,y:10,w:50,h:50,z:1`.
-  Click at `(30, 30)` (inside both).
-  Assert: returns frame B (z=1).
-
-### Step 6.3 — Background fill per frame
-
-**File:** `src/frameRenderer.ts`
-
-Add an optional `bgColor` field to `FrameContent` (or directly to `Frame`):
-
-```typescript
-export interface Frame {
-  ...
-  bgColor?: string; // e.g. "#1e1e2e" or undefined = transparent
-}
-```
-
-In `renderFrame`, before drawing content, if `frame.bgColor` is set:
-
-```typescript
-if (frame.bgColor) {
-  ctx.fillStyle = frame.bgColor;
-  ctx.fillRect(x, y, frame.w, frame.h);
-}
-```
-
-Background is not set automatically — it is opt-in. The draw tools in
-`editorDispatch.ts` set `bgColor` to the document background color (`BG =
-"#1e1e2e"`) when creating new rect frames via the "rect" draw tool. Frames
-loaded from scan (`framesFromRegions`) do not get a background (they inherit
-the document background, which is correct for scanned documents).
-
-**TDD steps:**
-
-- `renderFrame with bgColor fills rect before drawing content`
-  Assert: `fillRect` is called with bgColor before `fillText`.
-
-- `renderFrame without bgColor skips background fillRect`
-  Assert: `fillRect` not called (only `fillText` for content).
-
-- `createRectFrame via dispatch setTool=rect has bgColor set to BG`
-  In `editorDispatch.test.ts`: after `commitDraw` with rect tool, assert
-  `frames[0].bgColor === "#1e1e2e"`.
-
-### Step 6.4 — bringToFront / sendToBack actions
-
-**File:** `src/frameStore.ts` (extends Phase 4 store)
-
-Add actions to the zustand store:
-
-```typescript
-bringToFront: (id: string) => void
-sendToBack: (id: string) => void
-```
-
-`bringToFront` sets `frame.z = max(existing z values) + 1`.
-`sendToBack` sets `frame.z = min(existing z values) - 1`.
-
-**File:** `src/editorDispatch.ts`
-
-Add action types:
-
-```typescript
-| { type: "bringToFront" }   // acts on selectedId
-| { type: "sendToBack" }     // acts on selectedId
-```
-
-Keyboard shortcut: `]` → `bringToFront`, `[` → `sendToBack` (when a frame is
-selected). Wire in DemoV2 keyboard handler → dispatch.
-
-**TDD steps:**
-
-- `bringToFront increments z above all other frames`
-- `sendToBack decrements z below all other frames`
-- `bringToFront with no frames is a no-op`
-- `z-order keyboard shortcut ] calls bringToFront dispatch action`
-  (Use `inputMapper.test.ts`.)
+**Commit:** `feat: hitTestFrames iterates in reverse z-order, topmost frame wins`
 
 ---
 
-## Phase 7 — Cleanup
+### Task 6.6 — `]` / `[` keyboard shortcuts for z-order
 
-### Step 7.1 — Extract shared canvas mock to src/test-utils.ts
-
-Currently the `CanvasRenderingContext2D` mock is copy-pasted into multiple test
-files. Identify which files duplicate it:
-
-```
-grep -rl "getContext\|fillRect\|strokeRect" src/*.test.ts
-```
-
-Create `src/test-utils.ts`:
+**Failing test** (Playwright `e2e/zorder.spec.ts`):
 
 ```typescript
-export function makeMockCtx(): jest.Mocked<CanvasRenderingContext2D> { ... }
-export function makeMockCanvas(): HTMLCanvasElement { ... }
+test("] key sends selected frame forward one z-level", async ({ page }) => {
+  await page.goto("http://localhost:5173");
+  // Draw two overlapping frames, select the back one, press ]
+  // ... use page.keyboard / page.mouse
+  // Verify via screenshot that the previously-back frame now appears on top
+});
 ```
 
-Replace all inline mock definitions with `import { makeMockCtx } from
-"./test-utils"`.
+**Implementation** (`src/DemoV2.tsx` keydown handler):
 
-**TDD steps:**
-
-- Run `npm test` before and after. Test count identical, no failures.
-
-### Step 7.2 — Delete src/_crash.test.ts
-
-This file is a temporary diagnostic. Delete it.
-
+```typescript
+if (e.key === "]" && !mod) {
+  const selectedId = getSelectedId(stateRef.current);
+  if (selectedId) {
+    const frame = getFrames(stateRef.current).find(f => f.id === selectedId);
+    if (frame) {
+      stateRef.current = stateRef.current.update({
+        effects: [setZEffect.of({ id: selectedId, z: frame.z + 1 })],
+        annotations: [Transaction.addToHistory.of(true)],
+      }).state;
+      paint();
+    }
+  }
+  return;
+}
+if (e.key === "[" && !mod) {
+  const selectedId = getSelectedId(stateRef.current);
+  if (selectedId) {
+    const frame = getFrames(stateRef.current).find(f => f.id === selectedId);
+    if (frame) {
+      stateRef.current = stateRef.current.update({
+        effects: [setZEffect.of({ id: selectedId, z: Math.max(0, frame.z - 1) })],
+        annotations: [Transaction.addToHistory.of(true)],
+      }).state;
+      paint();
+    }
+  }
+  return;
+}
 ```
-git rm src/_crash.test.ts
+
+**Verify:** Select a frame. Press `]` — frame moves to front (covers others).
+Press `[` — frame moves to back. Cmd+Z restores previous z value.
+
+**Commit:** `feat: ] and [ keys adjust frame z-order with undo support`
+
+---
+
+### Phase 6 acceptance criteria
+
+- [ ] `npm test` passes.
+- [ ] `npx playwright test` passes.
+- [ ] `Frame` interface has `z: number`, default `0`.
+- [ ] Frames render back-to-front by ascending z.
+- [ ] Each frame has a solid background fill before glyphs — no character soup.
+- [ ] Hit test returns the highest-z frame at the clicked position.
+- [ ] `]` / `[` adjust z with undo support via CM history.
+
+---
+
+## Phase 7: Cleanup
+
+### Task 7.1 — Delete proseCursor.ts + proseCursor.test.ts
+
+**Precondition:** Task 5.2 complete (prose editing fully via CM).
+
+**Steps:**
+
+1. Verify no remaining imports:
+
+   ```bash
+   grep -r "proseCursor" src/
+   ```
+
+   Expected: zero results (DemoV2 no longer imports `insertChar`, `deleteChar`,
+   `CursorPos` from proseCursor).
+
+2. Delete:
+   - `src/proseCursor.ts`
+   - `src/proseCursor.test.ts`
+
+3. `npm test` — confirm no broken imports.
+
+**Commit:** `chore: delete proseCursor.ts — replaced by CM EditorState cursor`
+
+---
+
+### Task 7.2 — Extract shared canvas mock to test-utils.ts
+
+**Problem:** Multiple test files duplicate a `makeMockCtx()` helper that creates a
+fake `CanvasRenderingContext2D` recording draw calls. Duplication causes drift.
+
+**Steps:**
+
+1. Search for existing duplicates:
+
+   ```bash
+   grep -rl "makeMockCtx\|__calls" src/
+   ```
+
+2. Create `src/test-utils.ts`:
+
+   ```typescript
+   // Shared test utilities for canvas-rendering tests.
+   // Import from this file — do not define local makeMockCtx copies.
+
+   export interface CanvasCall {
+     method: string;
+     args: unknown[];
+   }
+
+   export interface MockCtx {
+     __calls: CanvasCall[];
+     fillRect: CanvasRenderingContext2D["fillRect"];
+     strokeRect: CanvasRenderingContext2D["strokeRect"];
+     fillText: CanvasRenderingContext2D["fillText"];
+     beginPath: CanvasRenderingContext2D["beginPath"];
+     moveTo: CanvasRenderingContext2D["moveTo"];
+     lineTo: CanvasRenderingContext2D["lineTo"];
+     stroke: CanvasRenderingContext2D["stroke"];
+     save: CanvasRenderingContext2D["save"];
+     restore: CanvasRenderingContext2D["restore"];
+     clip: CanvasRenderingContext2D["clip"];
+     rect: CanvasRenderingContext2D["rect"];
+     setTransform: CanvasRenderingContext2D["setTransform"];
+     translate: CanvasRenderingContext2D["translate"];
+     fillStyle: string | CanvasGradient | CanvasPattern;
+     strokeStyle: string | CanvasGradient | CanvasPattern;
+     lineWidth: number;
+     font: string;
+     textBaseline: CanvasTextBaseline;
+   }
+
+   export function makeMockCtx(): MockCtx {
+     const calls: CanvasCall[] = [];
+     const track =
+       (method: string) =>
+       (...args: unknown[]) => {
+         calls.push({ method, args });
+       };
+     return {
+       __calls: calls,
+       fillRect: track("fillRect") as MockCtx["fillRect"],
+       strokeRect: track("strokeRect") as MockCtx["strokeRect"],
+       fillText: track("fillText") as MockCtx["fillText"],
+       beginPath: track("beginPath") as MockCtx["beginPath"],
+       moveTo: track("moveTo") as MockCtx["moveTo"],
+       lineTo: track("lineTo") as MockCtx["lineTo"],
+       stroke: track("stroke") as MockCtx["stroke"],
+       save: track("save") as MockCtx["save"],
+       restore: track("restore") as MockCtx["restore"],
+       clip: track("clip") as MockCtx["clip"],
+       rect: track("rect") as MockCtx["rect"],
+       setTransform: track("setTransform") as MockCtx["setTransform"],
+       translate: track("translate") as MockCtx["translate"],
+       fillStyle: "",
+       strokeStyle: "",
+       lineWidth: 1,
+       font: "",
+       textBaseline: "top",
+     };
+   }
+   ```
+
+3. Update all test files that define local mock ctx to import from `test-utils.ts`.
+   Delete the local definitions.
+
+4. `npm test` — all pass.
+
+**Commit:** `refactor: extract shared MockCtx to src/test-utils.ts`
+
+---
+
+### Task 7.3 — Delete _crash.test.ts if it exists
+
+**Steps:**
+
+1. Check: `ls src/_crash.test.ts 2>/dev/null`
+
+2. If it exists: read it. If it contains only crash-to-verify-error-boundary tests
+   with no real business logic coverage, delete it.
+
+3. `npm test`.
+
+**Commit:** `chore: delete _crash.test.ts` (only if file exists)
+
+---
+
+### Task 7.4 — Fix serialize.ts: detect horizontal-only frame moves
+
+**Problem (R5 from master plan):** `childrenHaveMoved` only checks `minRow > 0`.
+A horizontal-only drag (dx > 0, dy = 0) sets `minRow = 0` → returns `false` →
+frame serialized at original position → drag silently reverts on save.
+
+**Failing test** (`src/serialize.test.ts`):
+
+```typescript
+it("detects horizontal-only frame move as a mutation", () => {
+  // Build a frame from a region starting at col 0.
+  // Move it right by 3 cols (dx = 3*charWidth, dy = 0).
+  // Expect framesToMarkdown to write the new position.
+  const cw = 9, ch = 18;
+  // ... (construct frame and region, call framesToMarkdown, assert output
+  //      contains the frame content at new column position)
+});
 ```
 
-Run `npm test` — count decreases by the number of tests in that file (expected).
+**Implementation:** Add `originalX` and `originalY` to `Frame`:
 
-### Step 7.3 — Final line count audit
+```typescript
+// src/frame.ts
+export interface Frame {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+  h: number;
+  originalX?: number;  // set by framesFromRegions; undefined for user-drawn frames
+  originalY?: number;
+  children: Frame[];
+  content: FrameContent | null;
+  clip: boolean;
+}
+```
 
-Run:
+In `framesFromRegions`, set `originalX: containerX, originalY: containerY` on the
+container frame. Children do not need `originalX/Y` — only top-level containers
+are compared against region positions.
+
+Update `childrenHaveMoved` in `serialize.ts`:
+
+```typescript
+function childrenHaveMoved(container: Frame): boolean {
+  // Explicit stored original position — covers horizontal-only moves
+  if (container.originalX !== undefined && container.x !== container.originalX) return true;
+  if (container.originalY !== undefined && container.y !== container.originalY) return true;
+
+  // Fallback heuristic for user-drawn frames (no originalX/Y)
+  // ... existing minRow check ...
+}
+```
+
+`moveFrame` and `resizeFrame` must preserve `originalX`/`originalY` in their
+spreads — `{ ...frame, x: ..., y: ... }` preserves `originalX`/`originalY`
+automatically since they are separate fields.
+
+**Verify:** Move a wireframe left/right only. Save. Reopen. Frame at new column.
+
+**Commit:** `fix: serialize detects horizontal-only frame moves via originalX/Y`
+
+---
+
+### Task 7.5 — Final line count audit
 
 ```bash
 wc -l src/*.ts src/*.tsx | sort -rn | head -20
 ```
 
-Targets:
+Targets (project rules):
+- `DemoV2.tsx` < 150 lines
+- Every other file ≤ 300 lines
+- Total source < 2,000 lines
 
-| File | Target |
-|------|--------|
-| `src/DemoV2.tsx` | ≤ 150 |
-| `src/canvasRenderer.ts` | ≤ 120 |
-| `src/editorDispatch.ts` | ≤ 200 |
-| `src/inputMapper.ts` | ≤ 60 |
-| `src/fileOps.ts` | ≤ 30 |
-| `src/frame.ts` | ≤ 310 (adds z + bgColor) |
-| `src/frameRenderer.ts` | ≤ 120 (adds bg fill) |
-| Total source | < 2,000 |
+If any file exceeds its target, split it before closing Phase 7. Common splits:
+- `editorState.ts` may grow large — split into `editorState.ts` (API) +
+  `editorEffects.ts` (effect/field definitions).
+- `frameRenderer.ts` is currently 107 lines — should stay under 300.
+- `canvasRenderer.ts` (new) — watch its size.
 
-If any file exceeds its target, do not ship. Refactor until it fits.
+**Commit:** `chore: final line-count audit — all files within limits`
 
-### Step 7.4 — Final test run
+---
+
+### Task 7.6 — Full suite + Playwright green
 
 ```bash
 npm test
 npx playwright test
+npm run build
 ```
 
-All tests must pass. No skipped tests. Target: 400+ tests (376 existing + new
-tests from this plan).
+All must pass. TypeScript build must be clean (no `@ts-expect-error` without
+justification comment, no `any` in new code).
+
+**Commit:** `chore: Phase 7 complete — all tests green, build clean`
 
 ---
 
-## Risk register
+### Phase 7 acceptance criteria
 
-| Risk | Mitigation |
-|------|-----------|
-| Zustand store not yet wired to React re-renders causing stale paints | Use `useFrameStore` selector hook — zustand triggers re-render on selected slice changes |
-| CM state updates from dispatch not reflected in `proseState` atom | Dispatch writes to a module-level CM state var AND calls a registered `onUpdate` callback that triggers `setProseState` |
-| Drag state living in `editorDispatch` module causes double-render on move | Paint is triggered by requestAnimationFrame in canvas useEffect, not by drag state itself — drag state is not React state |
-| `findFrameById` in dispatch needs to handle nested children | Keep existing recursive impl, move it verbatim to `editorDispatch.ts` or `src/frameUtils.ts` |
-| bgColor on scanned frames corrupts existing documents | `framesFromRegions` explicitly does not set bgColor — only draw tool dispatch sets it |
+- [ ] `src/proseCursor.ts` and `src/proseCursor.test.ts` deleted.
+- [ ] `src/test-utils.ts` exists and is imported by canvas test files.
+- [ ] `_crash.test.ts` deleted or confirmed absent.
+- [ ] Horizontal-only frame moves serialize correctly (R5 fix verified).
+- [ ] All source files ≤ 300 lines. `DemoV2.tsx` ≤ 150 lines.
+- [ ] `npm test` — 400+ tests, all green.
+- [ ] `npx playwright test` — all green.
+- [ ] `npm run build` — clean, no errors.
 
 ---
 
-## Execution order
+## Summary: files changed across Phase 5–7
 
+### Modified
+- `src/DemoV2.tsx` — rewritten to ~150 lines, 3 state-bearing refs
+- `src/frame.ts` — add `z: number`, `originalX?`, `originalY?` fields
+- `src/frameRenderer.ts` — solid background `fillRect` before glyph render
+- `src/editorState.ts` — add `setZEffect`, `addFrameEffect`, `deleteFrameEffect`,
+  `editTextFrameEffect`, `setTextEditEffect`, `setToolEffect`, `selectFrameEffect`,
+  `selectedIdField`, `textEditField`, `toolField`, `rebuildProseParts`,
+  `getSelectedId`, `getTextEdit`, `getTool`
+- `src/canvasRenderer.ts` — sort by z in `buildRenderState`
+- `src/serialize.ts` — fix `childrenHaveMoved` with `originalX/Y` comparison
+
+### Created
+- `src/test-utils.ts` — shared `makeMockCtx()`
+- `e2e/zorder.spec.ts` — Playwright z-order test
+
+### Deleted
+- `src/proseCursor.ts`
+- `src/proseCursor.test.ts`
+- `src/_crash.test.ts` (if it exists)
+
+---
+
+## Risks and mitigations specific to Phase 5–7
+
+### R1: Live-drag history pollution
+
+Dispatching `moveFrameEffect` on every `mousemove` (60 fps) creates one CM
+transaction per pixel. Without annotation, Cmd+Z steps through every pixel.
+
+**Mitigation (required):** Annotate all intermediate drag transactions:
+```typescript
+annotations: [Transaction.addToHistory.of(false)]
 ```
-Phase 5.1: canvasRenderer.ts (tests → impl → wire into DemoV2, keep refs)
-Phase 5.2: editorDispatch.ts (tests → impl, no UI changes yet)
-Phase 5.3.1: Migrate prose editing in DemoV2
-Phase 5.3.2: Migrate frame drag in DemoV2
-Phase 5.3.3: Migrate draw tools in DemoV2
-Phase 5.3.4: Migrate text frame editing in DemoV2
-Phase 5.3.5: Migrate file ops in DemoV2
-Phase 5.4: Integration tests in editorDispatch.test.ts
-Phase 6.1: Add z to Frame
-Phase 6.2: Sort by z in renderer + hit test
-Phase 6.3: bgColor per frame
-Phase 6.4: bringToFront / sendToBack
-Phase 7.1: Extract canvas mock to test-utils.ts
-Phase 7.2: Delete _crash.test.ts
-Phase 7.3: Line count audit
-Phase 7.4: Full test run
+On `mouseUp`, dispatch the final position without this annotation
+(`addToHistory` defaults to `true`). The completed drag is one undo step.
+
+### R2: Ephemeral refs vs CM state boundary
+
+The dividing line: **if Cmd+Z should NOT affect it, keep it as a React ref.**
+
+Stays as refs: `dragRef` (in-flight drag delta), `blinkRef` (cursor blink phase),
+`lastClickRef` (double-click detection), `drawPreviewRef` (dashed preview box),
+`textPlacementRef` (T-tool character accumulator).
+
+Goes into CM: frame positions, frame selection, active tool, prose cursor, text
+edit cursor col — all of these are undoable state.
+
+### R3: React re-renders from CM mutations
+
+`stateRef.current = state.update(...).state` does NOT trigger React re-renders.
+The toolbar needs to re-render when tool changes.
+
+**Mitigation:** One `useState<number>` tick counter in DemoV2:
+```typescript
+const [, forceUpdate] = useState(0);
 ```
 
-Each step is independently committable. Steps 5.3.1–5.3.5 are the only steps
-that carry risk of breaking the live editor — do them one at a time and verify
-in the browser after each.
+Call `forceUpdate(n => n + 1)` only when React-visible state changes (active tool,
+selection for toolbar state). Do NOT call it on every mousemove or keydown — that
+causes 60fps React renders. The canvas is imperative via `paint()` and does not
+need React to re-render.
+
+### R4: `getDoc(state)` returns CM Text, not string
+
+`getDoc(state)` from `@codemirror/state` returns a `Text` object.
+Use `.toString()` to get a plain string:
+```typescript
+const text = getDoc(state).toString();
+```
+Do not compare a CM `Text` with `===` to a string literal.
+
+### R5: Frame model may be hierarchical (container + children)
+
+Current `framesFromRegions` produces container frames with `children: Frame[]`.
+The CM `framesField` stores this tree. `getFrames(state)` returns top-level
+containers. Some operations (e.g., finding a frame by id, hit-testing deep inside
+a container) need to recurse into children.
+
+Before removing `findFrameById` from DemoV2 in Task 5.3, verify whether the new
+Phase 2/3 frame model is flat or hierarchical. If hierarchical, add a
+`findFrameById(frames: Frame[], id: string)` helper in `editorState.ts` and export
+it. Do not inline the recursion in DemoV2.
+
+### R6: `rebuildProseParts` line offset counting
+
+`rebuildProseParts` slices the CM doc using `region.text.split("\n").length` to
+advance `lineOffset` for prose regions only. Wireframe regions are skipped
+entirely — the CM doc contains only prose text, not wireframe lines.
+
+This assumes prose edits only change content within existing prose regions, not
+region count or order. If a prose edit adds a newline that crosses a region
+boundary (e.g., the user types Enter at the very end of a prose region),
+`lineOffset` will be wrong.
+
+**Mitigation for Phase 5:** Accept this edge case for the initial rewrite. Track
+it as a known limitation. A proper fix (Phase 8+) would store region boundaries
+as CM decorations that update as the doc grows, not as static line counts.
