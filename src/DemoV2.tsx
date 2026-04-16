@@ -185,7 +185,7 @@ export default function DemoV2() {
     for (const frame of framesRef.current) {
       if (frame.y + frame.h >= viewTop && frame.y <= viewBot) renderFrame(ctx, frame, 0, 0, cw, ch);
     }
-    const selectedId = getSelectedId(stateRef.current);
+    const selectedId = stateRef.current ? getSelectedId(stateRef.current) : null;
     if (selectedId) {
       const sel = findFrameById(framesRef.current, selectedId);
       if (sel) renderFrameSelection(ctx, sel.frame, sel.absX, sel.absY);
@@ -194,16 +194,16 @@ export default function DemoV2() {
     const cursor = proseCursorRef.current;
     if (cursor && blinkRef.current) {
       const charWidth = getCharWidth();
-      const srcLines = proseRef.current.split("\n");
-      let srcRow = 0;
+      // Match cursor.row (which comes from startCursor.segmentIndex via proseCursorFromClick)
+      // against each visual line's startCursor.segmentIndex
       for (const pl of linesRef.current) {
-        if (srcRow === cursor.row) {
+        if (pl.startCursor.segmentIndex === cursor.row &&
+            cursor.col >= pl.startCursor.graphemeIndex &&
+            cursor.col <= pl.startCursor.graphemeIndex + pl.text.length) {
           ctx.fillStyle = "#ffffff";
-          ctx.fillRect(pl.x + cursor.col * charWidth, pl.y, 2, LH);
+          ctx.fillRect(pl.x + (cursor.col - pl.startCursor.graphemeIndex) * charWidth, pl.y, 2, LH);
           break;
         }
-        const srcLineText = srcLines[srcRow] ?? "";
-        if (pl.text.length >= srcLineText.length) srcRow++;
       }
     }
     // Text frame cursor (blinking)
