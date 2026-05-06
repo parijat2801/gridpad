@@ -1,0 +1,102 @@
+[
+  {
+    "id": "frame-552-1778060657448",
+    "absX": 0,
+    "absY": 32.55,
+    "w": 1155.9375,
+    "h": 48.824999999999996,
+    "gridRow": 2,
+    "gridCol": 0,
+    "gridW": 120,
+    "gridH": 3,
+    "contentType": "container",
+    "text": null,
+    "dirty": true,
+    "childCount": 1,
+    "children": [
+      {
+        "id": "frame-545-1778060657448",
+        "absX": 0,
+        "absY": 32.55,
+        "w": 57.796875,
+        "h": 48.824999999999996,
+        "gridRow": 2,
+        "gridCol": 0,
+        "gridW": 6,
+        "gridH": 3,
+        "contentType": "rect",
+        "text": null,
+        "dirty": false,
+        "childCount": 1,
+        "children": [
+          {
+            "id": "frame-548-1778060657448",
+            "absX": 19.265625,
+            "absY": 48.824999999999996,
+            "w": 9.6328125,
+            "h": 16.275,
+            "gridRow": 3,
+            "gridCol": 2,
+            "gridW": 1,
+            "gridH": 1,
+            "contentType": "text",
+            "text": "A",
+            "dirty": false,
+            "childCount": 0,
+            "children": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "frame-553-1778060657448",
+    "absX": 0,
+    "absY": 130.20000000000002,
+    "w": 1155.9375,
+    "h": 48.824999999999996,
+    "gridRow": 8,
+    "gridCol": 0,
+    "gridW": 120,
+    "gridH": 3,
+    "contentType": "container",
+    "text": null,
+    "dirty": true,
+    "childCount": 1,
+    "children": [
+      {
+        "id": "frame-546-1778060657448",
+        "absX": 0,
+        "absY": 130.20000000000002,
+        "w": 57.796875,
+        "h": 48.824999999999996,
+        "gridRow": 8,
+        "gridCol": 0,
+        "gridW": 6,
+        "gridH": 3,
+        "contentType": "rect",
+        "text": null,
+        "dirty": false,
+        "childCount": 1,
+        "children": [
+          {
+            "id": "frame-550-1778060657448",
+            "absX": 19.265625,
+            "absY": 146.47500000000002,
+            "w": 9.6328125,
+            "h": 16.275,
+            "gridRow": 9,
+            "gridCol": 2,
+            "gridW": 1,
+            "gridH": 1,
+            "contentType": "text",
+            "text": "B",
+            "dirty": false,
+            "childCount": 0,
+            "children": []
+          }
+        ]
+      }
+    ]
+  }
+]
