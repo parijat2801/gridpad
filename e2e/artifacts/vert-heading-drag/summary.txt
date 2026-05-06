@@ -31,4 +31,4 @@ Markdown diff:
     + ""
 
 Prose doc after reload: 1 lines
-Frames before: 2  Frames after: 2
+Frames before: 3  Frames after: 3

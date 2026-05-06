@@ -1,4 +1,4 @@
- COMBOProse above
+Prose above COMBO
 
       ┌──────────────┐
       │              │

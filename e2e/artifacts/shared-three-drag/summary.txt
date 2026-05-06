@@ -25,4 +25,4 @@ Markdown diff:
     + "      └───┴──────┴─────────┘"
 
 Prose doc after reload: 1 lines
-Frames before: 7  Frames after: 7
+Frames before: 8  Frames after: 8

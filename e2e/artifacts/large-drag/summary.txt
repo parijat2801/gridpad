@@ -1,6 +1,6 @@
 Test: large-drag
 Input lines: 13
-Output lines: 27
+Output lines: 13
 Markdown match: false
 Visual diff: 0.00%
 Ghosts: 0
@@ -16,58 +16,13 @@ Markdown diff:
     + ""
   L4:
     - "│ A  │"
-    + "Middle"
+    + "┌────┐"
   L5:
     - "└────┘"
-    + ""
-  L7:
-    - "Middle"
-    + "Bottom"
-  L13:
-    - "Bottom"
-    + ""
-  L14:
-    - "<missing>"
-    + ""
-  L15:
-    - "<missing>"
-    + ""
-  L16:
-    - "<missing>"
-    + ""
-  L17:
-    - "<missing>"
-    + ""
-  L18:
-    - "<missing>"
-    + ""
-  L19:
-    - "<missing>"
-    + ""
-  L20:
-    - "<missing>"
-    + ""
-  L21:
-    - "<missing>"
-    + ""
-  L22:
-    - "<missing>"
-    + ""
-  L23:
-    - "<missing>"
-    + ""
-  L24:
-    - "<missing>"
-    + ""
-  L25:
-    - "<missing>"
-    + "┌────┐"
-  L26:
-    - "<missing>"
     + "│ A  │"
-  L27:
-    - "<missing>"
+  L6:
+    - ""
     + "└────┘"
 
 Prose doc after reload: 1 lines
-Frames before: 4  Frames after: 4
+Frames before: 6  Frames after: 7

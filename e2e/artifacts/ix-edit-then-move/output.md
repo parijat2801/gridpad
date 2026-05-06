@@ -1,4 +1,4 @@
- BEFORE_MOVEProse above
+Prose above BEFORE_MOVE
 
         ┌──────────────┐
         │              │

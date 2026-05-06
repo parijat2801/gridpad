@@ -1,16 +1,7 @@
 Prose A first
 
 
-Prose B second
-
-
-
-
-
-
-
-
-
 ┌──────────────┐
 │   Wireframe  │
 └──────────────┘
+Prose B second

@@ -1,12 +1,22 @@
 [
   {
     "depth": 0,
+    "contentType": "container",
+    "text": null,
+    "absX": 0,
+    "absY": 65.1,
+    "w": 1155.9375,
+    "h": 48.824999999999996,
+    "childCount": 1
+  },
+  {
+    "depth": 1,
     "contentType": "rect",
     "text": null,
     "absX": 0,
-    "absY": 53.474999999999994,
+    "absY": 65.1,
     "w": 38.53125,
-    "h": 40.106249999999996,
+    "h": 48.824999999999996,
     "childCount": 0
   }
 ]

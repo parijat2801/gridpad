@@ -1,6 +1,6 @@
 Test: add-rect
 Input lines: 5
-Output lines: 11
+Output lines: 9
 Markdown match: false
 Visual diff: 0.00%
 Ghosts: 0
@@ -11,24 +11,21 @@ Frame tree diffs: 0
 Invariant failures: 0
 
 Markdown diff:
+  L5:
+    - "A third one."
+    + "     ┌──────────┐"
   L6:
     - "<missing>"
-    + ""
+    + "     │          │"
   L7:
     - "<missing>"
-    + ""
+    + "     │          │"
   L8:
     - "<missing>"
-    + "     ┌──────────┐"
+    + "     └──────────┘"
   L9:
     - "<missing>"
-    + "     │          │"
-  L10:
-    - "<missing>"
-    + "     │          │"
-  L11:
-    - "<missing>"
-    + "     └──────────┘"
+    + "A third one."
 
 Prose doc after reload: 1 lines
-Frames before: 0  Frames after: 1
+Frames before: 0  Frames after: 3
