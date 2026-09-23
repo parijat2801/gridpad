@@ -1,4 +1,4 @@
- TYPEProse above
+Prose above TYPE
 
      ┌──────────────┐
      │              │

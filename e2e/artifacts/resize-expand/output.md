@@ -5,7 +5,6 @@ Prose above
 │                    │
 │                    │
 │                    │
-│                    │
 └────────────────────┘
 
 Prose below

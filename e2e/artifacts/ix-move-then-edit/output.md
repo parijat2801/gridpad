@@ -1,4 +1,4 @@
- AFTER_MOVEProse above
+Prose above AFTER_MOVE
 
         ┌──────────────┐
         │              │

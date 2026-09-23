@@ -10,8 +10,9 @@ export const PROSE_FONT_MEASURE = "16px Inter";
 /** Font string for canvas ctx.font — includes fallback for missing glyphs. */
 export const PROSE_FONT_RENDER = "16px Inter, sans-serif";
 
-/** Line height for prose text in pixels. Inter at 16px reads best at ~22px. */
-export const PROSE_LINE_HEIGHT = 22;
+/** Line height for prose text in pixels. Generous setting for readability —
+ * bands handle vertical layout independently from wireframe cell height. */
+export const PROSE_LINE_HEIGHT = 28;
 
 /** Wait for Inter to be loaded before measuring text.
  * Call once before first buildPreparedCache. */
