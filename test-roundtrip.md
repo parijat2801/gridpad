@@ -3,7 +3,6 @@
 Prose before wireframe.
 
 
-
 ┌────────────┐
 │  Box One   │
 └────────────┘
@@ -12,12 +11,12 @@ Prose before wireframe.
 
 Prose between wireframes.
 
-
-
 ┌──────┐  ┌──────┐
-│  A   │  │  B   │
+│      │  │      │
 └──────┘  └──────┘
 
 
 
-Prose after wireframes.
+
+Prose after xwirefrxames.
+this is a th

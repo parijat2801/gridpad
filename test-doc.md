@@ -9,8 +9,7 @@ This is a simple test page for Gridpad. Try dragging the boxes below, editing te
 A single rectangle:
 
 
-
-┌─-────────────────┐
+┌──────────────────┐
 │                  │
 │   Hello World    │
 │                  │
@@ -21,7 +20,6 @@ A single rectangle:
 ## Two Boxes
 
 Side by side:
-
 
 
 ┌──────────┐  ┌──────────┐
@@ -36,7 +34,6 @@ Side by side:
 A box inside a box:
 
 
-
 ┌────────────────────────┐
 │  Outer                 │
 │  ┌──────────────────┐  │
@@ -47,4 +44,4 @@ A box inside a box:
 
 
 
-Try editing this prose text too. Press Cmd+S to save and check the file in VS Code for any unexpected changes.
+Try editing this prose text too. Press Cmd+S to save andS check the file in VS Code for any unexpected changes.

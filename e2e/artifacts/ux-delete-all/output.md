@@ -1,13 +1,7 @@
 Top
 
 
-
-
-
 Middle
-
-
-
 
 
 Bottom
