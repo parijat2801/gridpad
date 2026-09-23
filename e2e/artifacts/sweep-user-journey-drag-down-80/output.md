@@ -1,24 +1,24 @@
 # User Onboarding Flow
 
-                │
-    ┌           Sign Up          ┐
-  Email                   Google
-  Verify                   OAuth
-    │                        │
-    │                    │
+
+Email                   Google
+Verify                   OAuth
+
+
+
          ┌──────────────┐
          │  Landing     │
          │  Page        │
          └──────────────┘
 
          ┌──────────────┐
-     ────┤  Sign Up     ├────
-   Verify│  Form        │ent
-   Email └───┬────┬─────┘en
+┌───┴────┤  Sign Up     ├────┴──┐
+│  Verify│  Form        │ent    │
+│  Email └───┬────┬─────┘en     │
 └───┬────────┘    └──────┬──────┘
-    └            ┬           ┘
-     ────────│───────────
-             │
+
+
+Avg completion: 3.2 minutes.
       ┌──────┴───────┐
       │  Profile     │
       │  Setup       │
@@ -30,10 +30,8 @@
       │       │    │ │
       │       └────┘ │
       └──────┬───────┘
-
+             │
       ┌──────┴───────┐
       │  Welcome     │
       │  Dashboard   │
       └──────────────┘
-
-Avg completion: 3.2 minutes.

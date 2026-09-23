@@ -8,17 +8,17 @@
          │  Sign Up     │
      ────┤  Form      ──┼─
          └──────────────┘
-                │
-    ┌           Sign Up          ┐
-  Email                   Google
-  Verify                   OAuth
+
+Email                   Google
+Verify                   OAuth
+
 ┌───┴────────┐    ┌──────────┴──┐
 │  Verify    │    │  Consent    │
 │  Email     │    │  Screen     │
 └───┬────────┘    └──────┬──────┘
-    │                        │
-    │                    │
-    └            ┬           ┘
+
+
+
       ┌──────┴───────┐
       │  Profile     │
       │  Setup       │
@@ -30,12 +30,10 @@
       │       │    │ │
       │       └────┘ │
       └──────┬───────┘
-
+             │
       ┌──────┴───────┐
       │  Welcome     │
       │  Dashboard   │
       └──────────────┘
-             │
-             │
 
 Avg completion: 3.2 minutes.

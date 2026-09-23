@@ -22,9 +22,8 @@
   │ └─────┘ │ │└─────┘│ │└──────┘│ │└───────┘│
   └─────────┘ └───────┘ └────────┘ └─────────┘
 
-           │                  │                   │
-           │                  │                   │
-                                                            │
-       │          │          │          │
+
+
+
 
 Each service owns its database. Communication via async events.

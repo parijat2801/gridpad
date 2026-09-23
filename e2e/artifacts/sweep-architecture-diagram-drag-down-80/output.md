@@ -1,11 +1,11 @@
 # System Architecture
 
-           │                  │                   │
-           │                  │                   │
-                                                            │
-       │          │          │          │
+
+
+
 
 Each service owns its database. Communication via async events.
+
 ┌─────────────────────────────────────────────────────────────────────┐
 │                        Load Balancer                                │
 └─────────────────────────────────────────────────────────────────────┘

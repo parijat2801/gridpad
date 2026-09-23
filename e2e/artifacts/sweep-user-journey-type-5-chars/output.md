@@ -6,18 +6,18 @@ SWEEP# User Onboarding Flow
          └──────┬───────┘
                 │
          ┌──────┴───────┐
-    ┌           Sign Up          ┐
+    ┌────┤  Sign Up     ├────┐
     │    │  Form        │    │
     │    └──────────────┘    │
-  Email                   Google
-  Verify                   OAuth
-    │                        │
+
+Email                   Google
+Verify                   OAuth
 ┌───┴────────┐    ┌──────────┴──┐
 │  Verify    │    │  Consent    │
 │  Email     │    │  Screen     │
 └───┬────────┘    └──────┬──────┘
     │                    │
-    └            ┬           ┘
+    └────────┬───────────┘
              │
       ┌──────┴───────┐
       │  Profile     │
@@ -35,5 +35,6 @@ SWEEP# User Onboarding Flow
       │  Welcome     │
       │  Dashboard   │
       └──────────────┘
+
 
 Avg completion: 3.2 minutes.

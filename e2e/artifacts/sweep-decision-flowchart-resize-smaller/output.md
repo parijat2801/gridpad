@@ -7,33 +7,31 @@
 │  Tests│
 │  Pass?│
 └───────┘
-     │
-   │    │
-  Yes   No
-   │    │
+
+
+Yes   No
+
 ┌──┴──┐ ┌──┴──────┐
 │ QA  │ │  Fix    │
 │Check│ │  Bugs   │
 └──┬──┘ └──┬──────┘
-
+   │       │
 ┌──┴───────┴──┐
 │   Deploy    │
 │  to Staging │
 └──────┬──────┘
-   │       │
+
 ┌──────┴──────┐
 │  Smoke Test │
 │  Pass?      │
 └──┬───────┬──┘
-       │
-   │       │
-  Yes      No
+
+
+Yes      No
 ┌──┴────┐ ┌┴────────┐
-│Deploy │ │ Rollback
-│  Prod │ │
-└───────┘ └──────────┘
-   │       │
-                     │
-                     │
+│Deploy │ │ Rollback │
+│  Prod │ │          │
+└───────┘ └──────────
+
 
 Review deployment logs after each release.

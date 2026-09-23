@@ -21,9 +21,8 @@
        │ │Redis│ │ ││Pg DB││ ││Pg DB ││ ││Stripe ││
        │ └─────┘ │ │└─────┘│ │└──────┘│ │└───────┘│
        └─────────┘ └───────┘ └────────┘ └─────────┘
-           │                  │                   │
-           │                  │                   │
-                                                            │
-       │          │          │          │
+
+
+
 
 Each service owns its database. Communication via async events.

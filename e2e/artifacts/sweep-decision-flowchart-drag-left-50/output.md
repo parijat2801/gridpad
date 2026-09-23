@@ -9,9 +9,9 @@
 │  Pass?   │
 └──┬────┬──┘
    │    │
-  Yes   No
-   │    │
-┌──┴──┐ ┌──┴──────┐
+
+Yes   No│
+┌──┴──┐ ├──┴──────┐
 │ QA  │ │  Fix    │
 │Check│ │  Bugs   │
 └──┬──┘ └──┬──────┘
@@ -26,11 +26,13 @@
 │  Pass?      │
 └──┬───────┬──┘
    │       │
-  Yes      No
+
    │       │
 ┌──┴────┐ ┌┴────────┐
 │Deploy │ │ Rollback │
 │  Prod │ │          │
 └───────┘ └──────────┘
+Yes      No
+
 
 Review deployment logs after each release.
