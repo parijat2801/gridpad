@@ -11,4 +11,4 @@ Frame tree diffs: 0
 Invariant failures: 0
 
 Prose doc after reload: 1 lines
-Frames before: 3  Frames after: 3
+Frames before: 4  Frames after: 4

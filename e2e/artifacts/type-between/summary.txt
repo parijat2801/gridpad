@@ -17,7 +17,7 @@ Invariant failures: 0
 Markdown diff:
   L7:
     - "Middle"
-    + " ADDEDMiddle"
+    + "Mid ADDEDdle"
 
 Prose doc after reload: 1 lines
-Frames before: 4  Frames after: 4
+Frames before: 6  Frames after: 6

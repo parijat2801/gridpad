@@ -5,12 +5,22 @@
     "text": null,
     "absX": 0,
     "absY": 26.737499999999997,
+    "w": 1155.9375,
+    "h": 93.58124999999998,
+    "childCount": 1
+  },
+  {
+    "depth": 1,
+    "contentType": "container",
+    "text": null,
+    "absX": 0,
+    "absY": 26.737499999999997,
     "w": 231.1875,
     "h": 93.58125,
     "childCount": 3
   },
   {
-    "depth": 1,
+    "depth": 2,
     "contentType": "rect",
     "text": null,
     "absX": 0,
@@ -20,7 +30,7 @@
     "childCount": 0
   },
   {
-    "depth": 1,
+    "depth": 2,
     "contentType": "rect",
     "text": null,
     "absX": 38.53125,
@@ -30,7 +40,7 @@
     "childCount": 0
   },
   {
-    "depth": 1,
+    "depth": 2,
     "contentType": "rect",
     "text": null,
     "absX": 38.53125,
@@ -40,7 +50,7 @@
     "childCount": 1
   },
   {
-    "depth": 2,
+    "depth": 3,
     "contentType": "text",
     "text": "X",
     "absX": 57.796875,

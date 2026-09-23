@@ -2,7 +2,7 @@ Test: ix-edit-then-move
 Input lines: 8
 Output lines: 8
 Markdown match: false
-Visual diff: 0.19%
+Visual diff: 0.00%
 Ghosts: 0
 Render failures: 0
 Prose issues: 0
@@ -28,4 +28,4 @@ Markdown diff:
     + "        └──────────────┘"
 
 Prose doc after reload: 1 lines
-Frames before: 1  Frames after: 1
+Frames before: 2  Frames after: 2

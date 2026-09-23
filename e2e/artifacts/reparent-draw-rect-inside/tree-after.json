@@ -1,0 +1,32 @@
+[
+  {
+    "depth": 0,
+    "contentType": "container",
+    "text": null,
+    "absX": 0,
+    "absY": 26.737499999999997,
+    "w": 1155.9375,
+    "h": 93.58124999999998,
+    "childCount": 1
+  },
+  {
+    "depth": 1,
+    "contentType": "rect",
+    "text": null,
+    "absX": 0,
+    "absY": 26.737499999999997,
+    "w": 308.25,
+    "h": 93.58124999999998,
+    "childCount": 1
+  },
+  {
+    "depth": 2,
+    "contentType": "rect",
+    "text": null,
+    "absX": 38.53125,
+    "absY": 66.84375,
+    "w": 48.1640625,
+    "h": 26.737499999999997,
+    "childCount": 0
+  }
+]

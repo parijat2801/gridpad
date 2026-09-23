@@ -1,12 +1,13 @@
+Top
+
+
+
+
+
+Middle
 ┌────┐
 │ B  │
 └────┼────┐
      │ A  │
      └────┘
-Top
-
-
-Middle
-
-
 Bottom
