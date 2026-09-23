@@ -1,12 +1,12 @@
 [
   {
-    "depth": 1,
+    "depth": 2,
     "contentType": "text",
-    "text": "Revenue Chart │",
+    "text": "Revenue Chart",
     "absX": 28.8984375,
-    "absY": 13.368749999999999,
-    "w": 154.125,
-    "h": 13.368749999999999,
+    "absY": 16.296875,
+    "w": 125.2265625,
+    "h": 16.296875,
     "childCount": 0
   }
 ]

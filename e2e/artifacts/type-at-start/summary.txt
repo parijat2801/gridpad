@@ -2,7 +2,7 @@ Test: type-at-start
 Input lines: 8
 Output lines: 8
 Markdown match: false
-Visual diff: 0.01%
+Visual diff: 0.00%
 Ghosts: 0
 Render failures: 0
 Prose issues: 0
@@ -16,4 +16,4 @@ Markdown diff:
     + "INSERTED Prose above"
 
 Prose doc after reload: 1 lines
-Frames before: 1  Frames after: 1
+Frames before: 2  Frames after: 2

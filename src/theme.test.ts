@@ -107,9 +107,9 @@ describe("theme defaults", () => {
     expect(DEFAULT_THEME.wireframeFontSize).toBe(16);
     expect(DEFAULT_THEME.wireframeColor).toBe("#e0e0e0");
     expect(DEFAULT_THEME.charWidthMultiplier).toBe(1.0);
-    expect(DEFAULT_THEME.charHeightMultiplier).toBe(1.4);
-    expect(DEFAULT_THEME.bgColor).toBe("#1e1e2e");
-    expect(DEFAULT_THEME.selectionColor).toBe("#4a90e2");
+    expect(DEFAULT_THEME.charHeightMultiplier).toBe(1.8);
+    expect(DEFAULT_THEME.bgColor).toBe("#121212");
+    expect(DEFAULT_THEME.selectionColor).toBe("#8d2a85");
     expect(DEFAULT_THEME.gridBorderColor).toBe("#444");
   });
 

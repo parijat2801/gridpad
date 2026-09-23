@@ -4,7 +4,7 @@ Top
 │ A  │
 └────┘
 
- ADDEDMiddle
+Middle ADDED
 
 ┌────┐
 │ B  │

@@ -1,6 +1,6 @@
 Test: resize-expand
 Input lines: 8
-Output lines: 11
+Output lines: 10
 Markdown match: false
 Visual diff: 0.00%
 Ghosts: 0
@@ -28,16 +28,13 @@ Markdown diff:
     + "│                    │"
   L8:
     - "Prose below"
-    + "│                    │"
+    + "└────────────────────┘"
   L9:
     - "<missing>"
-    + "└────────────────────┘"
-  L10:
-    - "<missing>"
     + ""
-  L11:
+  L10:
     - "<missing>"
     + "Prose below"
 
 Prose doc after reload: 1 lines
-Frames before: 1  Frames after: 1
+Frames before: 2  Frames after: 2

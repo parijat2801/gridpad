@@ -1,0 +1,102 @@
+[
+  {
+    "id": "frame-552-1778143938274",
+    "absX": 0,
+    "absY": 48.890625,
+    "w": 1155.9375,
+    "h": 48.890625,
+    "gridRow": 3,
+    "gridCol": 0,
+    "gridW": 120,
+    "gridH": 3,
+    "contentType": "container",
+    "text": null,
+    "dirty": true,
+    "childCount": 1,
+    "children": [
+      {
+        "id": "frame-545-1778143938274",
+        "absX": 0,
+        "absY": 48.890625,
+        "w": 57.796875,
+        "h": 48.890625,
+        "gridRow": 3,
+        "gridCol": 0,
+        "gridW": 6,
+        "gridH": 3,
+        "contentType": "rect",
+        "text": null,
+        "dirty": false,
+        "childCount": 1,
+        "children": [
+          {
+            "id": "frame-548-1778143938274",
+            "absX": 19.265625,
+            "absY": 65.1875,
+            "w": 9.6328125,
+            "h": 16.296875,
+            "gridRow": 4,
+            "gridCol": 2,
+            "gridW": 1,
+            "gridH": 1,
+            "contentType": "text",
+            "text": "A",
+            "dirty": false,
+            "childCount": 0,
+            "children": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "frame-553-1778143938274",
+    "absX": 0,
+    "absY": 130.375,
+    "w": 1155.9375,
+    "h": 48.890625,
+    "gridRow": 8,
+    "gridCol": 0,
+    "gridW": 120,
+    "gridH": 3,
+    "contentType": "container",
+    "text": null,
+    "dirty": true,
+    "childCount": 1,
+    "children": [
+      {
+        "id": "frame-546-1778143938274",
+        "absX": 0,
+        "absY": 130.375,
+        "w": 57.796875,
+        "h": 48.890625,
+        "gridRow": 8,
+        "gridCol": 0,
+        "gridW": 6,
+        "gridH": 3,
+        "contentType": "rect",
+        "text": null,
+        "dirty": false,
+        "childCount": 1,
+        "children": [
+          {
+            "id": "frame-550-1778143938274",
+            "absX": 19.265625,
+            "absY": 146.671875,
+            "w": 9.6328125,
+            "h": 16.296875,
+            "gridRow": 9,
+            "gridCol": 2,
+            "gridW": 1,
+            "gridH": 1,
+            "contentType": "text",
+            "text": "B",
+            "dirty": false,
+            "childCount": 0,
+            "children": []
+          }
+        ]
+      }
+    ]
+  }
+]

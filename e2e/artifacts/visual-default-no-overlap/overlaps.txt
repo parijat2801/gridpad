@@ -1,4 +1,4 @@
-Lines: 17
+Lines: 15
 Frames: 65
 Overlaps: 0
 None

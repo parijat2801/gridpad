@@ -1,12 +1,32 @@
 [
   {
     "depth": 0,
+    "contentType": "container",
+    "text": null,
+    "absX": 0,
+    "absY": 48.890625,
+    "w": 1155.9375,
+    "h": 65.1875,
+    "childCount": 1
+  },
+  {
+    "depth": 1,
     "contentType": "rect",
     "text": null,
     "absX": 0,
-    "absY": 120.31875,
+    "absY": 48.890625,
     "w": 154.125,
-    "h": 53.474999999999994,
+    "h": 65.1875,
+    "childCount": 1
+  },
+  {
+    "depth": 2,
+    "contentType": "text",
+    "text": "Prose below",
+    "absX": 0,
+    "absY": 114.078125,
+    "w": 105.9609375,
+    "h": 16.296875,
     "childCount": 0
   }
 ]

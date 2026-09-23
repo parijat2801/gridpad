@@ -1,8 +1,8 @@
 Test: backspace-merge
 Input lines: 8
-Output lines: 8
+Output lines: 7
 Markdown match: false
-Visual diff: 0.00%
+Visual diff: 0.01%
 Ghosts: 0
 Render failures: 0
 Prose issues: 0
@@ -13,7 +13,28 @@ Invariant failures: 0
 Markdown diff:
   L1:
     - "Line one"
-    + "ine one"
+    + "Line oneLine two"
+  L2:
+    - "Line two"
+    + ""
+  L3:
+    - ""
+    + "┌────┐"
+  L4:
+    - "┌────┐"
+    + "│ A  │"
+  L5:
+    - "│ A  │"
+    + "└────┘"
+  L6:
+    - "└────┘"
+    + ""
+  L7:
+    - ""
+    + "End"
+  L8:
+    - "End"
+    + "<missing>"
 
 Prose doc after reload: 1 lines
-Frames before: 2  Frames after: 2
+Frames before: 3  Frames after: 3

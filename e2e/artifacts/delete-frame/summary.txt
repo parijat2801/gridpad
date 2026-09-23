@@ -1,8 +1,8 @@
 Test: delete-frame
 Input lines: 8
-Output lines: 8
+Output lines: 4
 Markdown match: false
-Visual diff: 0.12%
+Visual diff: 0.00%
 Ghosts: 0
 Render failures: 0
 Prose issues: 0
@@ -16,13 +16,19 @@ Markdown diff:
     + ""
   L4:
     - "│              │"
-    + ""
+    + "Prose below"
   L5:
     - "│              │"
-    + ""
+    + "<missing>"
   L6:
     - "└──────────────┘"
-    + ""
+    + "<missing>"
+  L7:
+    - ""
+    + "<missing>"
+  L8:
+    - "Prose below"
+    + "<missing>"
 
 Prose doc after reload: 1 lines
-Frames before: 1  Frames after: 0
+Frames before: 2  Frames after: 0

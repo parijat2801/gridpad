@@ -1,7 +1,7 @@
 INSERTEDText
 
 
-More text
 ┌──────┐  ┌──────┐
 │  A   │  │  B   │
 └──────┘  └──────┘
+More text

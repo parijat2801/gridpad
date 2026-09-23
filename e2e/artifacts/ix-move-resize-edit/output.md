@@ -4,7 +4,7 @@ Top
     │ A  │
     └────┘
 
-Mid BETWEENdle
+Middle BETWEEN
 
 ┌───────┐
 │       │

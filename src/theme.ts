@@ -57,9 +57,9 @@ export const DEFAULT_THEME: Readonly<Theme> = Object.freeze({
   wireframeFontSize: 16,
   wireframeColor: "#e0e0e0",
   charWidthMultiplier: 1.0,
-  charHeightMultiplier: 1.4, // was the magic 1.4 multiplier in grid.ts:28
-  bgColor: "#1e1e2e",
-  selectionColor: "#4a90e2",
+  charHeightMultiplier: 1.8,
+  bgColor: "#121212",
+  selectionColor: "#8d2a85",
   gridBorderColor: "#444",
 });
 

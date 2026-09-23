@@ -1,8 +1,8 @@
- FIRSTProse above
+Prose above FIRST
 
      ┌──────────────┐
      │              │
      │              │
      └──────────────┘
 
- SECONDProse below
+Prose below SECOND
