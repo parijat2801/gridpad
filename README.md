@@ -61,3 +61,7 @@ On macOS, `tauri build` produces a `.app` (and `.dmg`) under `src-tauri/target/r
 - Default `vite build` produces a Tauri-friendly bundle at `base: '/'`.
 - For the gh-pages site, build with the explicit base override:
   `vite build --base=/gridpad/`
+
+## License
+
+MIT. See [LICENSE](LICENSE).
